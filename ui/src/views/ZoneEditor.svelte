@@ -48,6 +48,7 @@
   interface ZoneInfo {
     id: number;
     name: string;
+    area: number;
     encounters: number | null;
     music: number[];
     textBank?: number;
@@ -59,6 +60,21 @@
     terrain: number[];
     flags: number[];
     events: MapEvent[];
+  }
+  interface MapTheme {
+    area: number;
+    name: string;
+    textureSet: number;
+    modelSet: number;
+    indoor: boolean;
+    compatible: boolean;
+    reason: string | null;
+  }
+  interface PropAsset {
+    sourceArea: number;
+    model: number;
+    name: string;
+    sourceName: string;
   }
   interface MessageRef {
     bank: number;
@@ -227,12 +243,18 @@
   let picked = $state<MapEvent | null>(null);
   let placed = $state<Prop[]>([]);
   let propModels = $state<number[]>([]);
+  // All-area objects are filtered by exact texture-name dependencies.
+  let propLibrary = $state<PropAsset[]>([]);
+  let newAssetKey = $state<number | null>(null);
+  let mapThemes = $state<MapTheme[]>([]);
+  let themeArea = $state<number | null>(null);
   // Model file name per model id of the zone's area (pc_01, stair_u01...).
   let modelNames = $state<Record<number, string>>({});
   let pickedProp = $state<Prop | null>(null);
   let showProps = $state(false);
-  // The model "Add object" places.
-  let newModel = $state<number | null>(null);
+  // The selected library object is encoded as sourceArea * 65536 + model.
+  // Its model is imported with a free target-area ID before placement.
+
   // Bumped when placed models change, so the picture is drawn again.
   let renderStamp = $state(0);
   // The side panel's tab, per what is selected.
@@ -445,6 +467,7 @@
       terrain = next.terrain;
       flags = next.flags;
       map = next;
+      void loadThemes(current, next.zone.area);
       tick++;
       const keep = picked;
       picked = keep ? (map.events.find((e) => e.kind === keep.kind && e.index === keep.index) ?? null) : null;
@@ -457,17 +480,59 @@
     }
   }
 
+  async function loadThemes(zone: number, selectedArea: number) {
+    try {
+      const found = await invoke<MapTheme[]>("map_themes", { zone });
+      if (zone !== current) return;
+      mapThemes = found;
+      themeArea = selectedArea;
+    } catch (err) {
+      if (zone === current) {
+        mapThemes = [];
+        themeArea = selectedArea;
+        error = `Could not load compatible map environments: ${String(err)}`;
+      }
+    }
+  }
+
+  async function changeTheme(area: number) {
+    if (readOnly || busy || area === themeArea) return;
+    const candidate = mapThemes.find((theme) => theme.area === area);
+    if (!candidate?.compatible) return;
+    const before = themeArea;
+    busy = true;
+    error = null;
+    try {
+      await invoke("set_map_theme", { zone: current, area });
+      themeArea = area;
+      renderStamp++;
+      await load();
+      onSaved();
+    } catch (err) {
+      themeArea = before;
+      error = `Environment was not changed: ${String(err)}`;
+    } finally {
+      busy = false;
+    }
+  }
+
   async function loadProps() {
     const zone = current;
     try {
-      const list = await invoke<Prop[]>("props", { zone });
-      const models = await invoke<number[]>("prop_models", { zone });
-      const names = await invoke<[number, string][]>("prop_model_names", { zone }).catch(() => []);
+      const [list, models, names, library] = await Promise.all([
+        invoke<Prop[]>("props", { zone }),
+        invoke<number[]>("prop_models", { zone }),
+        invoke<[number, string][]>("prop_model_names", { zone }).catch(() => []),
+        invoke<PropAsset[]>("prop_library", { zone }).catch(() => []),
+      ]);
       if (zone !== current) return;
       placed = list;
       propModels = models;
       modelNames = Object.fromEntries(names);
-      if (newModel === null || !propModels.includes(newModel)) newModel = propModels[0] ?? null;
+      propLibrary = library;
+      if (newAssetKey === null || !propLibrary.some((p) => assetKey(p) === newAssetKey)) {
+        newAssetKey = propLibrary.length ? assetKey(propLibrary[0]) : null;
+      }
       loadPropInfo([...list.map((q) => q.model), ...models]);
     } catch {
       placed = [];
@@ -563,12 +628,19 @@
   }
 
   async function addProp(p: Pt) {
-    if (newModel === null) return;
+    if (newAssetKey === null) return;
     busy = true;
     try {
+      const sourceArea = Math.floor(newAssetKey / 65536);
+      const sourceModel = newAssetKey % 65536;
+      const model = await invoke<number>("import_prop_model", {
+        zone: current,
+        sourceArea,
+        sourceModel,
+      });
       const [chunk, index] = await invoke<[number, number]>("add_prop", {
         zone: current,
-        model: newModel,
+        model,
         x: p.x + 0.5,
         z: p.z + 0.5,
         y: 0,
@@ -1824,7 +1896,14 @@
     ] as [string, MapEvent[]][];
   });
   const painting = $derived(tool !== "select");
-  const objectOptions = $derived(propModels.map((m) => [m, objectName(m)] as [number, string]));
+  const assetKey = (p: PropAsset) => p.sourceArea * 65536 + p.model;
+  const propAssetThumb = (key: number) =>
+    asset(`propasset/${Math.floor(key / 65536)}/${key % 65536}?px=64`);
+  const objectOptions = $derived(propLibrary.map((p) => {
+    const key = assetKey(p);
+    const [label] = objectBase(p.name);
+    return [key, `${label || p.name} · ${p.sourceName} (${p.model})`] as [number, string];
+  }));
   const tipLeft = $derived(Math.min(mouse.x + 14, (stage?.clientWidth ?? 9999) - 190));
   const stageCursor = $derived(adding ? "copy" : painting ? "crosshair" : "default");
 
@@ -1881,6 +1960,32 @@
         {#each zones as z}<option value={z.id}>{z.label}</option>{/each}
       </select>
     {/if}
+    <label class="theme-picker" title="Only environments with matching ground textures and placed-object models can be selected">
+      <span>Environment</span>
+      <select
+        value={themeArea ?? map?.zone.area ?? -1}
+        disabled={readOnly || busy || !mapThemes.length}
+        onchange={(e) => changeTheme(Number((e.currentTarget as HTMLSelectElement).value))}
+        aria-label="Map environment and tileset"
+      >
+        {#if mapThemes.some((theme) => theme.compatible)}
+          <optgroup label="Compatible environments">
+            {#each mapThemes.filter((theme) => theme.compatible) as theme (theme.area)}
+              <option value={theme.area}>{theme.name} · {theme.indoor ? "Indoor" : "Outdoor"} · textures {theme.textureSet}</option>
+            {/each}
+          </optgroup>
+        {/if}
+        {#if mapThemes.some((theme) => !theme.compatible)}
+          <optgroup label="Unavailable: missing dependencies">
+            {#each mapThemes.filter((theme) => !theme.compatible) as theme (theme.area)}
+              <option value={theme.area} disabled title={theme.reason ?? "Missing model or texture dependencies"}>
+                {theme.name} · unavailable
+              </option>
+            {/each}
+          </optgroup>
+        {/if}
+      </select>
+    </label>
     <div class="spacer"></div>
     {#if renderOk}
       <div class="seg" role="radiogroup" aria-label="Look">
@@ -1934,10 +2039,18 @@
           </button>
         {/each}
       {/if}
-      {#if adding === "prop" && propModels.length}
-        <h3>Object to place</h3>
-        {#if newModel !== null}
-          <SearchSelect bind:value={newModel} options={objectOptions} icon={propThumb} label="Object to place" />
+      {#if adding === "prop"}
+        <h3>Compatible objects</h3>
+        {#if propLibrary.length}
+          <SearchSelect
+            bind:value={newAssetKey}
+            options={objectOptions}
+            icon={propAssetThumb}
+            label="Search all compatible objects"
+          />
+          <p class="muted small">{propLibrary.length} models available from matching indoor and outdoor asset sets. Models are copied into this map's set with a free ID.</p>
+        {:else}
+          <p class="muted small">No compatible models were found for this environment. Choose another compatible environment or add its texture dependencies first.</p>
         {/if}
       {/if}
       {#if painting}
@@ -2724,6 +2837,16 @@
   }
   .bar button {
     padding: 0.2rem 0.7rem;
+  }
+  .theme-picker {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--muted);
+    font-size: 0.78rem;
+  }
+  .theme-picker select {
+    max-width: 17rem;
   }
   .bar select {
     max-width: 14rem;
