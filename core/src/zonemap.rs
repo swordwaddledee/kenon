@@ -176,7 +176,7 @@ pub fn zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<Vec<(usize, usize,
 
 
 /// The byte range occupied by a chunk's final object section.
-fn chunk_object_span(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
+pub(crate) fn chunk_object_span(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
     let n = rd16(bytes, 2).ok_or_else(|| Error::Format("map chunk has no section count".into()))? as usize;
     if n == 0 {
         return Err(Error::Format("map chunk has no object section".into()));
@@ -1047,14 +1047,16 @@ mod ground_stamp_tests {
     use super::*;
 
     fn stub_chunk(objects: &[u8], trailing: &[u8]) -> Vec<u8> {
-        let start = 16usize;
+        // WB chunks use section pointers at 0x0C and 0x10 for the object list.
+        let start = 20usize;
         let end = start + objects.len();
         let mut bytes = vec![0u8; end + trailing.len()];
         bytes[..2].copy_from_slice(b"WB");
-        bytes[2..4].copy_from_slice(&2u16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&3u16.to_le_bytes());
         bytes[4..8].copy_from_slice(&12u32.to_le_bytes());
-        bytes[8..12].copy_from_slice(&(start as u32).to_le_bytes());
-        bytes[12..16].copy_from_slice(&(end as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&16u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(start as u32).to_le_bytes());
+        bytes[16..20].copy_from_slice(&(end as u32).to_le_bytes());
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
@@ -1069,15 +1071,15 @@ mod ground_stamp_tests {
         let destination = stub_chunk(&destination_objects, &[]);
         let stamped = ground_with_destination_objects(&ground, &destination).unwrap();
 
-        assert_eq!(rd32(&stamped, 12), Some(36));
-        assert_eq!(rd32(&stamped, 16), Some(1));
-        assert_eq!(&stamped[20..36], &(0u8..16).collect::<Vec<_>>());
-        assert_eq!(&stamped[36..], &[0xAA, 0xBB]);
+        assert_eq!(rd32(&stamped, 16), Some(40));
+        assert_eq!(rd32(&stamped, 20), Some(1));
+        assert_eq!(&stamped[24..40], &(0u8..16).collect::<Vec<_>>());
+        assert_eq!(&stamped[40..], &[0xAA, 0xBB]);
     }
 
     #[test]
     fn ground_stamp_rejects_truncated_object_sections() {
-        let broken = [b'W', b'B', 2, 0, 12, 0, 0, 0, 16, 0, 0, 0, 15, 0, 0, 0];
+        let broken = [b'W', b'B', 3, 0, 12, 0, 0, 0, 16, 0, 0, 0, 20, 0, 0, 0, 19, 0, 0, 0];
         assert!(chunk_object_span(&broken).is_err());
     }
 }
