@@ -336,6 +336,13 @@ pub fn resize_zone(
         }
     }
 
+    let new_matrix_id = next_archive_member(bridge, MATRICES)?;
+    // The zone header's matrixId field is 0..254 in Black/White.
+    if new_matrix_id >= 255 {
+        return Err(Error::BadPath(
+            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
+        ));
+    }
     let mut next_chunk = next_archive_member(bridge, CHUNKS)?;
     for cell in 0..cell_count {
         let chunk_bytes = match sources.get(&cell).copied() {
@@ -371,13 +378,6 @@ pub fn resize_zone(
         matrix_bytes[at..at + 4].copy_from_slice(&(chunk_id as u32).to_le_bytes());
     }
 
-    let new_matrix_id = next_archive_member(bridge, MATRICES)?;
-    // The zone header's matrixId field is 0..254 in Black/White.
-    if new_matrix_id >= 255 {
-        return Err(Error::BadPath(
-            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
-        ));
-    }
     crate::catalog::write_member(
         bridge,
         Member { arc: MATRICES, index: new_matrix_id },
@@ -476,8 +476,10 @@ pub fn stamp_ground_chunk(
         .ok_or_else(|| Error::Format("map matrix chunk table is truncated".into()))?;
     chunk_slot.copy_from_slice(&(new_chunk as u32).to_le_bytes());
     let new_matrix = next_archive_member(bridge, MATRICES)?;
-    if new_matrix >= u16::MAX as usize {
-        return Err(Error::BadPath("no free map matrix ID remains".into()));
+    if new_matrix >= 255 {
+        return Err(Error::BadPath(
+            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
+        ));
     }
     crate::catalog::write_member(
         bridge,
@@ -860,6 +862,17 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
     let map = zone_map(bridge, zone_id)?;
     let current = matrix(bridge, zone.matrix)?;
     let matrix_shared = zones.iter().any(|other| other.id != zone_id && other.matrix == zone.matrix);
+    let detached_matrix = if matrix_shared {
+        let new_matrix = next_archive_member(bridge, MATRICES)?;
+        if new_matrix >= 255 {
+            return Err(Error::BadPath(
+                "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
+            ));
+        }
+        Some(new_matrix)
+    } else {
+        None
+    };
     let mut matrix_bytes = bridge.member(Member { arc: MATRICES, index: zone.matrix as usize })?;
     let needed = 8usize.checked_add(current.width.saturating_mul(current.height).saturating_mul(4))
         .ok_or_else(|| Error::Format("map matrix size overflows".into()))?;
@@ -929,13 +942,7 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
     for (_, (index, bytes)) in changed {
         crate::catalog::write_member(bridge, Member { arc: CHUNKS, index }, &bytes)?;
     }
-    if matrix_shared {
-        let new_matrix = next_archive_member(bridge, MATRICES)?;
-        if new_matrix >= 255 {
-            return Err(Error::BadPath(
-                "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
-            ));
-        }
+    if let Some(new_matrix) = detached_matrix {
         crate::catalog::write_member(
             bridge,
             Member { arc: MATRICES, index: new_matrix },

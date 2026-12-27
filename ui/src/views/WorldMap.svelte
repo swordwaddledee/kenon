@@ -85,8 +85,8 @@
   let mapSetup = $state<{ zone: number; width: number; height: number; placeId: number } | null>(null);
   let locationName = $state("");
   let savingLocation = $state(false);
-  let resizeWidth = $state("1");
-  let resizeHeight = $state("1");
+  let resizeWidth = $state(1);
+  let resizeHeight = $state(1);
   let resizingMap = $state(false);
   let trainerNames = $state<Entry[]>([]);
   // The largest whole scale that fits the pane, unless the user zoomed.
@@ -194,8 +194,8 @@
       selected = { zone, place: map.zone.place || slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
       locationName = map.zone.place || slot.place || slot.name;
       mapSetup = { zone, width: map.width, height: map.height, placeId: map.zone.placeId };
-      resizeWidth = String(Math.max(1, Math.ceil(map.width / 32)));
-      resizeHeight = String(Math.max(1, Math.ceil(map.height / 32)));
+      resizeWidth = Math.max(1, Math.ceil(map.width / 32));
+      resizeHeight = Math.max(1, Math.ceil(map.height / 32));
     } catch (e) {
       placeError = String(e);
     } finally {
@@ -303,8 +303,8 @@
         "zone_map", { zone: setup.zone }
       );
       mapSetup = { ...setup, width: map.width, height: map.height, placeId: map.zone.placeId };
-      resizeWidth = String(Math.max(1, Math.ceil(map.width / 32)));
-      resizeHeight = String(Math.max(1, Math.ceil(map.height / 32)));
+      resizeWidth = Math.max(1, Math.ceil(map.width / 32));
+      resizeHeight = Math.max(1, Math.ceil(map.height / 32));
       await onSaved();
     } catch (e) {
       placeError = `Could not resize this map: ${String(e)}`;
@@ -434,13 +434,13 @@
             <strong>{mapSetup.width} × {mapSetup.height} tiles</strong>
             <span class="muted">Current 3D footprint</span>
           </div>
-          <label class="field">
+          <div class="field">
             <span>Map size (32 × 32 tile chunks)</span>
             <div class="resize-fields">
               <label><span>Width</span><input type="number" min="1" max="32" bind:value={resizeWidth} disabled={readOnly || resizingMap} /></label>
               <label><span>Height</span><input type="number" min="1" max="32" bind:value={resizeHeight} disabled={readOnly || resizingMap} /></label>
             </div>
-          </label>
+          </div>
           <p class="muted small">New cells copy this map's ground style and start without objects. Every chunk is made independent so painting and building placement stay local. Shrinking trims the far edges.</p>
           <div class="row-actions">
             <button onclick={saveLocationName} disabled={readOnly || savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
