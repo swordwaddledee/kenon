@@ -258,6 +258,53 @@ fn chunks_need_private_copies(
     })
 }
 
+/// Build a private mode-0 matrix with the same dimensions and sparse cell
+/// layout as its source. Placements are (original cell index, new chunk ID).
+fn private_matrix_bytes(
+    width: usize,
+    height: usize,
+    source: &[u8],
+    placements: &[(usize, u32)],
+) -> Result<Vec<u8>, Error> {
+    if source.len() < 8 {
+        return Err(Error::Format("map matrix header is truncated".into()));
+    }
+    let cell_count = width
+        .checked_mul(height)
+        .ok_or_else(|| Error::Format("map matrix cell count overflows".into()))?;
+    let len = 8usize
+        .checked_add(
+            cell_count
+                .checked_mul(4)
+                .ok_or_else(|| Error::Format("map matrix size overflows".into()))?,
+        )
+        .ok_or_else(|| Error::Format("map matrix size overflows".into()))?;
+    let width = u16::try_from(width)
+        .map_err(|_| Error::Format("map matrix width exceeds 16 bits".into()))?;
+    let height = u16::try_from(height)
+        .map_err(|_| Error::Format("map matrix height exceeds 16 bits".into()))?;
+
+    let mut bytes = vec![0u8; len];
+    bytes[8..].fill(0xFF);
+    if let Some(reserved) = rd16(source, 2) {
+        bytes[2..4].copy_from_slice(&reserved.to_le_bytes());
+    }
+    // Mode 0 exposes exactly the non-empty cells listed in this new matrix.
+    bytes[0..2].copy_from_slice(&0u16.to_le_bytes());
+    bytes[4..6].copy_from_slice(&width.to_le_bytes());
+    bytes[6..8].copy_from_slice(&height.to_le_bytes());
+
+    let mut seen = HashSet::new();
+    for &(cell, chunk) in placements {
+        if cell >= cell_count || chunk == u32::MAX || !seen.insert(cell) {
+            return Err(Error::Format("private map matrix placement is invalid".into()));
+        }
+        let at = 8 + cell * 4;
+        bytes[at..at + 4].copy_from_slice(&chunk.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
 /// Copy a zone's chunk references into a private mode-0 matrix without
 /// filling empty cells or changing the original matrix coordinates.
 fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
@@ -337,21 +384,17 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
         .cloned()
         .ok_or_else(|| Error::BadPath("no project is open: changes need a mod to go in".into()))?;
 
-    let matrix_len = 8usize
-        .checked_add(
-            cell_count
-                .checked_mul(4)
-                .ok_or_else(|| Error::Format("map matrix size overflows".into()))?,
-        )
-        .ok_or_else(|| Error::Format("map matrix size overflows".into()))?;
-    let mut matrix_bytes = vec![0u8; matrix_len];
-    matrix_bytes[8..].fill(0xFF);
-    if let Some(reserved) = rd16(&old_matrix_bytes, 2) {
-        matrix_bytes[2..4].copy_from_slice(&reserved.to_le_bytes());
-    }
-    matrix_bytes[0..2].copy_from_slice(&0u16.to_le_bytes());
-    matrix_bytes[4..6].copy_from_slice(&(old_matrix.width as u16).to_le_bytes());
-    matrix_bytes[6..8].copy_from_slice(&(old_matrix.height as u16).to_le_bytes());
+    let placements: Vec<(usize, u32)> = owned
+        .iter()
+        .enumerate()
+        .map(|(offset, (cell, _))| (*cell, (next_chunk + offset) as u32))
+        .collect();
+    let matrix_bytes = private_matrix_bytes(
+        old_matrix.width,
+        old_matrix.height,
+        &old_matrix_bytes,
+        &placements,
+    )?;
 
     let headers_member = Member {
         arc: ZONE_HEADERS,
@@ -377,8 +420,6 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
         project
             .write_member(CHUNKS, target, &stored)
             .map_err(|error| Error::Missing(error.to_string()))?;
-        let at = 8 + *cell * 4;
-        matrix_bytes[at..at + 4].copy_from_slice(&(target as u32).to_le_bytes());
     }
 
     // New chunks and their matrix are complete before the zone header changes.
@@ -392,7 +433,6 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
     )?;
     header_slot.copy_from_slice(&(new_matrix_id as u16).to_le_bytes());
     crate::catalog::write_member(bridge, headers_member, &headers)?;
-    bridge.invalidate();
     Ok(())
 }
 
@@ -1864,6 +1904,30 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn private_matrix_serialization_preserves_sparse_cells_and_dimensions() {
+        let width = 3usize;
+        let height = 2usize;
+        let mut source = vec![0u8; 8 + width * height * 8];
+        source[0..2].copy_from_slice(&1u16.to_le_bytes());
+        source[2..4].copy_from_slice(&0xA55Au16.to_le_bytes());
+        source[4..6].copy_from_slice(&(width as u16).to_le_bytes());
+        source[6..8].copy_from_slice(&(height as u16).to_le_bytes());
+        let placements = [(0usize, 700u32), (4usize, 701u32)];
+        let private = private_matrix_bytes(width, height, &source, &placements).unwrap();
+
+        assert_eq!(rd16(&private, 0), Some(0));
+        assert_eq!(rd16(&private, 2), Some(0xA55A));
+        assert_eq!(rd16(&private, 4), Some(3));
+        assert_eq!(rd16(&private, 6), Some(2));
+        assert_eq!(rd32(&private, 8), Some(700));
+        assert_eq!(rd32(&private, 12), Some(u32::MAX));
+        assert_eq!(rd32(&private, 16), Some(u32::MAX));
+        assert_eq!(rd32(&private, 20), Some(u32::MAX));
+        assert_eq!(rd32(&private, 24), Some(701));
+        assert_eq!(rd32(&private, 28), Some(u32::MAX));
     }
 
     #[test]
