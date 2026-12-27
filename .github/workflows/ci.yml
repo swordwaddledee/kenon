@@ -57,11 +57,7 @@ jobs:
 
       - name: Build Windows desktop application
         if: runner.os == 'Windows'
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          uploadWorkflowArtifacts: true
+        run: cargo build --release -p kenon
 
       # A successful compile alone does not prove the WebView starts. Launch
       # the fresh executable on the Windows runner and make sure startup does
