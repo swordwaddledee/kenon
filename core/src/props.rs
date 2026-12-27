@@ -403,17 +403,23 @@ fn visible_member_count(bridge: &Bridge, archive: u16) -> Result<usize, Error> {
     Ok(base.max(project))
 }
 
+/// Archive pair selected by field_buildmodel.c from the area's
+/// ZONEDATA_GetAreaInnerOuter flag: 0xE5/0xB0 for inner, 0xE6/0xB1 for outer.
+fn building_archives(indoor: bool) -> (u16, u16) {
+    if indoor {
+        (BUILDINGS_INDOOR, 176)
+    } else {
+        (BUILDINGS_OUTDOOR, 177)
+    }
+}
+
 pub(crate) fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLocation, Error> {
     let area_file = bridge.read_file("a/0/1/3")?;
     let rec = area_file
         .get(area as usize * 10..area as usize * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {area}")))?;
     let indoor = rec[6] != 0;
-    let (model_archive, texture_archive) = if indoor {
-        (BUILDINGS_INDOOR, 176)
-    } else {
-        (BUILDINGS_OUTDOOR, 177)
-    };
+    let (model_archive, texture_archive) = building_archives(indoor);
     let count = visible_member_count(bridge, model_archive)?;
     let member = building_member_for_area(area, count);
     Ok(BuildingLocation {
@@ -953,6 +959,12 @@ fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inner_outer_flag_selects_the_matching_model_and_texture_archives() {
+        assert_eq!(building_archives(true), (229, 176));
+        assert_eq!(building_archives(false), (230, 177));
+    }
 
     #[test]
     fn project_appended_building_sets_are_resolved_by_the_prop_picker() {
