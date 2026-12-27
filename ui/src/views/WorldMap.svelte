@@ -9,8 +9,8 @@
   import SearchSelect from "morphe/SearchSelect.svelte";
   import ZoneEditor from "./ZoneEditor.svelte";
 
-  // Unova as the game's Town Map draws it, with its cities, routes and
-  // places from the map's own table.
+  // The game's Town Map is a reference; the slot picker below exposes every
+  // zone, including maps which have no Town Map marker.
   let {
     readOnly,
     onOpen,
@@ -169,7 +169,7 @@
     const slot = allZones.find((z) => z.id === zone);
     if (!slot || loadingPlace) return;
     play("decide");
-    selected = { zone, place: slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
+    selected = { zone, place: slot.name, kind: "place", x: 0, y: 0, fly: false };
     zones = [];
     placeError = null;
     loadingPlace = true;
