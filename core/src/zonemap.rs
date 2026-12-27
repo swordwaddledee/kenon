@@ -40,7 +40,7 @@ fn rd32(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The byte offset of the first tile record of a chunk, and the grid size.
-fn chunk_grid(bytes: &[u8]) -> Option<(usize, u16, u16)> {
+pub(crate) fn chunk_grid(bytes: &[u8]) -> Option<(usize, u16, u16)> {
     match bytes.get(..2)? {
         b"WB" | b"GC" | b"RD" => {
             let grid = rd32(bytes, 8)? as usize;
