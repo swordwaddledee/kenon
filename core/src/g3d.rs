@@ -1157,7 +1157,7 @@ mod tests {
         let pd = mk_dict(4, &[0; 4], &["shared_pal"]);
         let texel_offset = 0x3C + td.len() + pd.len();
         let mut texels = vec![0x55; 16]; // PAL4: all pixels use colour 1.
-        texels.extend(vec![0x11; 32]); // PAL16: all pixels use colour 1.
+        texels.extend(vec![0xFF; 32]); // PAL16: all pixels use colour 15.
         let palette_offset = texel_offset + texels.len();
         let mut block = b"TEX0".to_vec();
         block.extend(vec![0u8; 0x3C - 4]);
@@ -1316,26 +1316,27 @@ mod tests {
                 .unwrap()
                 .unwrap();
         let tex = Tex0::parse(find_tex0(&merged)[0]).unwrap();
+        let source_tex = Tex0::parse(find_tex0(&source)[0]).unwrap();
         assert_eq!(
             tex.palettes.iter().filter(|p| p.name == "shared_pal").count(),
             1
         );
-        assert_eq!(
-            tex.decode_with_palette(
-                tex.textures.iter().position(|t| t.name == "a").unwrap(),
-                Some("shared_pal")
-            ).unwrap().get(1, 0),
-            Tex0::parse(find_tex0(&source)[0]).unwrap()
-                .decode_with_palette(0, Some("shared_pal")).unwrap().get(1, 0)
-        );
-        assert_eq!(
-            tex.decode_with_palette(
-                tex.textures.iter().position(|t| t.name == "b").unwrap(),
-                Some("shared_pal")
-            ).unwrap().get(1, 0),
-            Tex0::parse(find_tex0(&source)[0]).unwrap()
-                .decode_with_palette(1, Some("shared_pal")).unwrap().get(1, 0)
-        );
+        let a_index = tex.textures.iter().position(|t| t.name == "a").unwrap();
+        let b_index = tex.textures.iter().position(|t| t.name == "b").unwrap();
+        let expected_a = source_tex
+            .decode_with_palette(0, Some("shared_pal"))
+            .unwrap();
+        let expected_b = source_tex
+            .decode_with_palette(1, Some("shared_pal"))
+            .unwrap();
+        let actual_a = tex
+            .decode_with_palette(a_index, Some("shared_pal"))
+            .unwrap();
+        let actual_b = tex
+            .decode_with_palette(b_index, Some("shared_pal"))
+            .unwrap();
+        assert_eq!(actual_a.get(1, 0), expected_a.get(1, 0));
+        assert_eq!(actual_b.get(1, 0), expected_b.get(1, 0));
     }
 
     #[test]
