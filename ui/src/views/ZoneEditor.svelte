@@ -694,6 +694,7 @@
       onSaved();
       renderStamp++;
       await load();
+      await loadProps();
       pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
       picked = null;
     } catch (err) {
@@ -746,7 +747,7 @@
     } catch (err) {
       if (switchArea) {
         await invoke("set_map_theme", { zone: current, area: previousArea }).catch(() => {});
-        themeArea = previousArea;
+        themeArea = canonicalArea(previousArea);
         await load();
       }
       error = String(err);
