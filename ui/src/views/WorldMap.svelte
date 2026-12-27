@@ -340,7 +340,7 @@
           <h3>Januz location setup</h3>
           <label class="field">
             <span>Location name</span>
-            <input bind:value={locationName} maxlength="32" placeholder="e.g. Lowell" disabled={savingLocation} />
+            <input bind:value={locationName} maxlength="32" placeholder="e.g. Lowell" disabled={readOnly || savingLocation} />
           </label>
           <p class="muted small">
             This changes the game's shared place-name entry. {allZones.filter((z) => z.placeId === mapSetup?.placeId).length}
@@ -351,7 +351,7 @@
             <span class="muted">Existing map footprint</span>
           </div>
           <div class="row-actions">
-            <button onclick={saveLocationName} disabled={savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
+            <button onclick={saveLocationName} disabled={readOnly || savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
               {savingLocation ? "Saving..." : "Save location name"}
             </button>
             <button class="primary" onclick={() => edit(mapSetup!.zone)} disabled={savingLocation}>Open map editor</button>
