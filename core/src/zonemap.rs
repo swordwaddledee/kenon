@@ -1082,6 +1082,39 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<St
     })
 }
 
+/// Restore one matrix cell only when it still points to the chunk created
+/// by the stamp being undone. All other cells and header/ownership data stay
+/// byte-for-byte unchanged.
+fn restore_chunk_pointer_bytes(
+    matrix_bytes: &mut [u8],
+    cell: usize,
+    expected_chunk: u32,
+    previous_chunk: u32,
+) -> Result<(), Error> {
+    if previous_chunk == u32::MAX {
+        return Err(Error::BadPath("cannot restore an empty ground chunk pointer".into()));
+    }
+    let at = 8usize
+        .checked_add(
+            cell.checked_mul(4)
+                .ok_or_else(|| Error::Format("map matrix pointer offset overflows".into()))?,
+        )
+        .ok_or_else(|| Error::Format("map matrix pointer offset overflows".into()))?;
+    let slot = matrix_bytes
+        .get_mut(at..at + 4)
+        .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
+    let current = u32::from_le_bytes(slot.try_into().map_err(|_| {
+        Error::Format("map matrix chunk pointer is truncated".into())
+    })?);
+    if current != expected_chunk {
+        return Err(Error::BadPath(
+            "cannot undo ground stamp because its destination cell has changed".into(),
+        ));
+    }
+    slot.copy_from_slice(&previous_chunk.to_le_bytes());
+    Ok(())
+}
+
 /// Restore a ground-chunk pointer changed by an in-place stamp. Refuses
 /// to overwrite a cell which has changed since the stamp being undone.
 pub fn restore_ground_chunk_pointer(
@@ -1092,9 +1125,6 @@ pub fn restore_ground_chunk_pointer(
     expected_chunk: u32,
     previous_chunk: u32,
 ) -> Result<(), Error> {
-    if previous_chunk == u32::MAX {
-        return Err(Error::BadPath("cannot restore an empty ground chunk pointer".into()));
-    }
     bridge.member(Member {
         arc: CHUNKS,
         index: previous_chunk as usize,
@@ -1140,21 +1170,12 @@ pub fn restore_ground_chunk_pointer(
     if current.mode == 1 && current.zones.get(cell) != Some(&(zone_id as u32)) {
         return Err(Error::BadPath("ground stamp undo cell is not owned by this zone".into()));
     }
-    if current.chunks.get(cell).copied() != Some(expected_chunk) {
-        return Err(Error::BadPath(
-            "cannot undo ground stamp because its destination cell has changed".into(),
-        ));
-    }
     let member = Member {
         arc: MATRICES,
         index: zone.matrix as usize,
     };
     let mut bytes = bridge.member(member)?;
-    let at = 8 + cell * 4;
-    let slot = bytes
-        .get_mut(at..at + 4)
-        .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
-    slot.copy_from_slice(&previous_chunk.to_le_bytes());
+    restore_chunk_pointer_bytes(&mut bytes, cell, expected_chunk, previous_chunk)?;
     crate::catalog::write_member(bridge, member, &bytes)
 }
 
@@ -2082,6 +2103,33 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn chunk_pointer_undo_changes_only_the_expected_cell() {
+        let mut matrix = vec![0u8; 8 + 4 * 4];
+        matrix[0..2].copy_from_slice(&1u16.to_le_bytes());
+        matrix[4..6].copy_from_slice(&2u16.to_le_bytes());
+        matrix[6..8].copy_from_slice(&2u16.to_le_bytes());
+        for (cell, chunk) in [10u32, 20, 30, 40].iter().enumerate() {
+            matrix[8 + cell * 4..12 + cell * 4].copy_from_slice(&chunk.to_le_bytes());
+        }
+        let before_other_cells = [
+            rd32(&matrix, 8).unwrap(),
+            rd32(&matrix, 16).unwrap(),
+            rd32(&matrix, 20).unwrap(),
+        ];
+        restore_chunk_pointer_bytes(&mut matrix, 1, 20, 11).unwrap();
+        assert_eq!(rd32(&matrix, 8), Some(before_other_cells[0]));
+        assert_eq!(rd32(&matrix, 12), Some(11));
+        assert_eq!(rd32(&matrix, 16), Some(before_other_cells[1]));
+        assert_eq!(rd32(&matrix, 20), Some(before_other_cells[2]));
+
+        let snapshot = matrix.clone();
+        assert!(restore_chunk_pointer_bytes(&mut matrix, 1, 99, 20).is_err());
+        assert_eq!(matrix, snapshot);
+        assert!(restore_chunk_pointer_bytes(&mut matrix, 1, 11, u32::MAX).is_err());
+        assert_eq!(matrix, snapshot);
     }
 
     #[test]
