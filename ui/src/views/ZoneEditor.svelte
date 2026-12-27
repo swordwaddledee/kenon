@@ -898,7 +898,7 @@
         }
         await load(false);
       } catch (err) {
-        error = `Could not isolate this map's ground chunks before editing: ${String(err)}`;
+        error = `Could not isolate this map's data before editing: ${String(err)}`;
       }
     };
     void start();
