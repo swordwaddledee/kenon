@@ -59,10 +59,6 @@ const MATRICES: u16 = 9;
 const CHUNKS: u16 = 8;
 const ZONE_HEADERS: u16 = 12;
 const GROUND_TEXTURES: u16 = 14;
-const BUILDINGS_OUTDOOR: u16 = 230;
-const BUILDINGS_INDOOR: u16 = 229;
-const BUILDING_TEXTURES_OUTDOOR: u16 = 177;
-const BUILDING_TEXTURES_INDOOR: u16 = 176;
 const LIGHT_TABLES: u16 = 61;
 const TEXTURE_SRT: u16 = 69;
 const TEXTURE_SWAPS: u16 = 70;
@@ -539,37 +535,22 @@ fn chunk(bytes: &[u8]) -> Option<Chunk<'_>> {
     })
 }
 
-/// The building archive member for an area.
-fn building_member(area: u16, count: usize) -> usize {
-    let m = if area >= 0xD2 {
-        area as usize - 0xD2
-    } else if area >= 2 {
-        (area as usize - 2) / 4
-    } else {
-        0
-    };
-    if m < count {
-        m
-    } else {
-        0
-    }
-}
-
 /// Building models of an area: table id -> model, and their textures.
 struct Buildings {
     models: HashMap<u16, Arc<Model>>,
     textures: Textures,
 }
 
-fn load_buildings(bridge: &Bridge, area: u16, indoor: bool) -> Option<Buildings> {
-    let (arc, tex_arc) = if indoor {
-        (BUILDINGS_INDOOR, BUILDING_TEXTURES_INDOOR)
-    } else {
-        (BUILDINGS_OUTDOOR, BUILDING_TEXTURES_OUTDOOR)
-    };
-    let count = bridge.base_archive(arc).ok()?.len();
-    let index = building_member(area, count);
-    let m = bridge.member(Member { arc, index }).ok()?;
+fn load_buildings(bridge: &Bridge, area: u16) -> Option<Buildings> {
+    // Use the shared project-aware lookup so custom area rows and appended
+    // model/texture archive members resolve exactly as they do in the picker.
+    let location = crate::props::building_location(bridge, area).ok()?;
+    let m = bridge
+        .member(Member {
+            arc: location.model_archive,
+            index: location.model_member,
+        })
+        .ok()?;
     let n = *m.get(2)? as usize / 2;
     let mut models = HashMap::new();
     for i in 0..n {
@@ -582,8 +563,8 @@ fn load_buildings(bridge: &Bridge, area: u16, indoor: bool) -> Option<Buildings>
     }
     let textures = bridge
         .member(Member {
-            arc: tex_arc,
-            index,
+            arc: location.texture_archive,
+            index: location.texture_member,
         })
         .unwrap_or_default();
     Some(Buildings {
@@ -957,10 +938,7 @@ const AUTO_CUT_TILES: f32 = 6.0;
 /// All triangles of a zone in world units, x east and z south from the
 /// zone's origin corner (tile (0, 0) starts at the origin).
 fn build_scene(bridge: &Bridge, c: &Cells, key: &SceneKey) -> Result<Scene, Error> {
-    let area_file = bridge
-        .source()
-        .read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let area_file = bridge.read_file("a/0/1/3")?;
     // Four seasonal variants of each area.
     let index = if (2..0xD2).contains(&c.area) {
         c.area as usize + key.season as usize % 4
@@ -972,7 +950,6 @@ fn build_scene(bridge: &Bridge, c: &Cells, key: &SceneKey) -> Result<Scene, Erro
         .get(index * 10..index * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {index}")))?;
     let tex_set = rd16(rec, 2).unwrap_or(0) as usize;
-    let indoor = rec[6] != 0;
     let member = |arc: u16, index: u8| {
         (index != 0xFF)
             .then(|| {
@@ -1004,7 +981,7 @@ fn build_scene(bridge: &Bridge, c: &Cells, key: &SceneKey) -> Result<Scene, Erro
             .unwrap_or_default(),
     );
     let mut buildings = if key.buildings {
-        load_buildings(bridge, c.area, indoor)
+        load_buildings(bridge, c.area)
     } else {
         None
     };
@@ -2553,14 +2530,11 @@ fn prop_scene(bridge: &Bridge, zone: usize, model: u16) -> Result<PropScene, Err
 /// The same renderer for an asset-library model identified by its source
 /// area, before it has been imported into the destination map's set.
 fn prop_scene_area(bridge: &Bridge, area: u16, model: u16) -> Result<PropScene, Error> {
-    let area_file = bridge
-        .source()
-        .read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let area_file = bridge.read_file("a/0/1/3")?;
     let rec = area_file
         .get(area as usize * 10..area as usize * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {area}")))?;
-    let mut buildings = load_buildings(bridge, area, rec[6] != 0)
+    let mut buildings = load_buildings(bridge, area)
         .ok_or_else(|| Error::Missing(format!("models of area {area}")))?;
     let m = buildings
         .models
