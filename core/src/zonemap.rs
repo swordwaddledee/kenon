@@ -898,7 +898,22 @@ pub struct GroundChunkStamp {
 /// The chunk is copied into a new NARC member and a private matrix is made
 /// for this zone, so other locations sharing the original matrix are safe.
 /// Returns the old matrix id for an undo operation.
-pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u16, Error> {
+/// Data needed to undo a ground-chunk stamp.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StampUndo {
+    /// Present only when the stamp had to detach a shared mode-0 matrix.
+    pub previous_matrix: Option<u16>,
+    /// Chunk referenced by the destination cell before the stamp.
+    pub previous_chunk: u32,
+    /// Chunk referenced by the destination cell after the stamp.
+    pub current_chunk: u32,
+}
+
+/// Replace one 32 by 32 cell with a reusable chunk from any other map.
+/// A shared mode-0 matrix is detached; mode-1 or unique mode-0 matrices are
+/// updated in place and can be undone by restoring the previous cell pointer.
+pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<StampUndo, Error> {
     let GroundChunkStamp {
         zone_id,
         target_x,
@@ -957,14 +972,14 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u1
             "there is no map chunk at the selected destination cell".into(),
         ));
     }
-    let destination_chunk = current_matrix.chunks[matrix_cell] as usize;
+    let previous_chunk = current_matrix.chunks[matrix_cell];
     let ground = bridge.member(Member {
         arc: CHUNKS,
         index: source_chunk,
     })?;
     let destination = bridge.member(Member {
         arc: CHUNKS,
-        index: destination_chunk,
+        index: previous_chunk as usize,
     })?;
     let Some((_, gw, gh)) = chunk_grid(&ground) else {
         return Err(Error::Format(
@@ -985,9 +1000,18 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u1
     }
     let merged = ground_with_destination_objects(&ground, &destination)?;
 
-    // Preflight both archive allocations before adding dependencies. If a
-    // later write fails, only unused texture/chunk/matrix members can remain;
-    // the zone header is changed last and never points at incomplete assets.
+    // Only a shared mode-0 matrix needs a new matrix ID. Mode-1 matrices
+    // retain their per-cell owner table, and a unique mode-0 matrix is already
+    // isolated, so both can update just this cell's pointer in place.
+    let matrix_shared = zones
+        .iter()
+        .any(|other| other.id != zone_id && other.matrix == old_matrix);
+    let previous_matrix = if matrix_requires_copy(current_matrix.mode, matrix_shared) {
+        Some(next_free_matrix_member(bridge, &reserved_matrix_ids)? as u16)
+    } else {
+        None
+    };
+
     let new_chunk = next_archive_member(bridge, CHUNKS)?;
     if new_chunk >= u32::MAX as usize {
         return Err(Error::BadPath("no free chunk member index remains".into()));
@@ -1001,10 +1025,28 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u1
         .get_mut(chunk_at..chunk_at + 4)
         .ok_or_else(|| Error::Format("map matrix chunk table is truncated".into()))?;
     chunk_slot.copy_from_slice(&(new_chunk as u32).to_le_bytes());
-    let new_matrix = next_free_matrix_member(bridge, &reserved_matrix_ids)?;
 
-    // Bring the mesh's named textures and palettes into the destination
-    // environment's own seasonal banks. The map keeps its current area ID.
+    let headers_member = Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    };
+    let mut headers = bridge.member(headers_member)?;
+    let header_slot = if previous_matrix.is_some() {
+        let at = zone_id
+            .checked_mul(ZONE_RECORD)
+            .and_then(|base| base.checked_add(4))
+            .ok_or_else(|| Error::BadPath("zone matrix header offset overflows".into()))?;
+        Some(
+            headers
+                .get_mut(at..at + 2)
+                .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?,
+        )
+    } else {
+        None
+    };
+
+    // Dependencies are written first; neither the chunk nor matrix pointer
+    // can become reachable before the destination texture banks contain them.
     crate::map_assets::import_ground_chunk_textures(
         bridge,
         zone_id,
@@ -1012,8 +1054,6 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u1
         source_chunk,
         season,
     )?;
-
-    // The dependencies are available before the new chunk becomes reachable.
     crate::catalog::write_member(
         bridge,
         Member {
@@ -1022,27 +1062,100 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u1
         },
         &merged,
     )?;
+    let target_matrix = previous_matrix.unwrap_or(old_matrix);
     crate::catalog::write_member(
         bridge,
         Member {
             arc: MATRICES,
-            index: new_matrix,
+            index: target_matrix as usize,
         },
         &matrix_bytes,
     )?;
-
-    let headers_member = Member {
-        arc: ZONE_HEADERS,
-        index: 0,
-    };
-    let mut headers = bridge.member(headers_member)?;
-    let at = zone_id * ZONE_RECORD + 4;
-    if at + 2 > headers.len() {
-        return Err(Error::Missing(format!("zone {zone_id}")));
+    if let (Some(new_matrix), Some(slot)) = (previous_matrix, header_slot) {
+        slot.copy_from_slice(&new_matrix.to_le_bytes());
+        crate::catalog::write_member(bridge, headers_member, &headers)?;
     }
-    headers[at..at + 2].copy_from_slice(&(new_matrix as u16).to_le_bytes());
-    crate::catalog::write_member(bridge, headers_member, &headers)?;
-    Ok(old_matrix)
+    Ok(StampUndo {
+        previous_matrix,
+        previous_chunk,
+        current_chunk: new_chunk as u32,
+    })
+}
+
+/// Restore a ground-chunk pointer changed by an in-place stamp. Refuses
+/// to overwrite a cell which has changed since the stamp being undone.
+pub fn restore_ground_chunk_pointer(
+    bridge: &Bridge,
+    zone_id: usize,
+    target_x: usize,
+    target_z: usize,
+    expected_chunk: u32,
+    previous_chunk: u32,
+) -> Result<(), Error> {
+    if previous_chunk == u32::MAX {
+        return Err(Error::BadPath("cannot restore an empty ground chunk pointer".into()));
+    }
+    bridge.member(Member {
+        arc: CHUNKS,
+        index: previous_chunk as usize,
+    })?;
+    let zones = world::zones(bridge)?;
+    let zone = zones
+        .get(zone_id)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    let current = matrix(bridge, zone.matrix)?;
+    let matrix_shared = zones
+        .iter()
+        .any(|other| other.id != zone_id && other.matrix == zone.matrix);
+    if matrix_requires_copy(current.mode, matrix_shared) {
+        return Err(Error::BadPath(
+            "cannot undo an in-place stamp because this map's matrix is now shared".into(),
+        ));
+    }
+    let owned: Vec<(usize, usize)> = (0..current.width * current.height)
+        .filter(|&i| current.chunks[i] != u32::MAX)
+        .filter(|&i| current.mode != 1 || current.zones.get(i) == Some(&(zone_id as u32)))
+        .map(|i| (i % current.width, i / current.width))
+        .collect();
+    let cx0 = owned
+        .iter()
+        .map(|p| p.0)
+        .min()
+        .ok_or_else(|| Error::Format(format!("zone {zone_id} has no map chunks")))?;
+    let cz0 = owned
+        .iter()
+        .map(|p| p.1)
+        .min()
+        .ok_or_else(|| Error::Format(format!("zone {zone_id} has no map chunks")))?;
+    let cx = cx0
+        .checked_add(target_x)
+        .ok_or_else(|| Error::BadPath("ground chunk x coordinate overflows".into()))?;
+    let cz = cz0
+        .checked_add(target_z)
+        .ok_or_else(|| Error::BadPath("ground chunk z coordinate overflows".into()))?;
+    if cx >= current.width || cz >= current.height {
+        return Err(Error::BadPath("ground stamp undo is outside the current map".into()));
+    }
+    let cell = cz * current.width + cx;
+    if current.mode == 1 && current.zones.get(cell) != Some(&(zone_id as u32)) {
+        return Err(Error::BadPath("ground stamp undo cell is not owned by this zone".into()));
+    }
+    if current.chunks.get(cell).copied() != Some(expected_chunk) {
+        return Err(Error::BadPath(
+            "cannot undo ground stamp because its destination cell has changed".into(),
+        ));
+    }
+    let member = Member {
+        arc: MATRICES,
+        index: zone.matrix as usize,
+    };
+    let mut bytes = bridge.member(member)?;
+    let at = 8 + cell * 4;
+    let slot = bytes
+        .get_mut(at..at + 4)
+        .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
+    slot.copy_from_slice(&previous_chunk.to_le_bytes());
+    crate::catalog::write_member(bridge, member, &bytes)
 }
 
 /// Restore a zone's prior matrix reference. Used by the editor's undo stack;

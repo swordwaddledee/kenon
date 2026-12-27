@@ -2715,7 +2715,7 @@ async fn stamp_ground_chunk(
     source_z: usize,
     season: usize,
     reserved_matrix_ids: Option<Vec<u16>>,
-) -> Result<u16, String> {
+) -> Result<kenon_core::zonemap::StampUndo, String> {
     let bridge = state.need_bridge()?;
     kenon_core::zonemap::stamp_ground_chunk(
         &bridge,
@@ -2729,6 +2729,27 @@ async fn stamp_ground_chunk(
             season,
             reserved_matrix_ids: reserved_matrix_ids.unwrap_or_default(),
         },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_ground_chunk_pointer(
+    state: State<'_, AppState>,
+    zone: usize,
+    target_x: usize,
+    target_z: usize,
+    expected_chunk: u32,
+    previous_chunk: u32,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::restore_ground_chunk_pointer(
+        &bridge,
+        zone,
+        target_x,
+        target_z,
+        expected_chunk,
+        previous_chunk,
     )
     .map_err(|e| e.to_string())
 }
@@ -3838,6 +3859,7 @@ pub fn run() {
             create_custom_environment,
             ground_library,
             stamp_ground_chunk,
+            restore_ground_chunk_pointer,
             set_zone_matrix,
             resize_zone,
             ensure_private_zone_events,

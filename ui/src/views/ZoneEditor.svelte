@@ -183,7 +183,7 @@
     | { t: "move"; kind: Kind; index: number; x: number; z: number }
     | { t: "add"; kind: Kind; index: number }
     | { t: "prop"; chunk: number; index: number; x: number; z: number; y: number; rot: number }
-    | { t: "matrix"; previous: number }
+    | { t: "stamp"; targetX: number; targetZ: number; previousMatrix: number | null; previousChunk: number; currentChunk: number }
     | { t: "theme"; previous: number };
 
   const TOOLS: [Tool, string, string][] = [
@@ -437,9 +437,10 @@
   const previewFrames = $derived([...new Set(animSteps.map((s) => s.frame))]);
   let undo = $state<Step[]>([]);
   function matrixUndoReservations(): number[] {
-    return undo
-      .filter((step): step is Extract<Step, { t: "matrix" }> => step.t === "matrix")
-      .map((step) => step.previous);
+    return undo.flatMap((step) => {
+      if (step.t === "stamp" && step.previousMatrix !== null) return [step.previousMatrix];
+      return [];
+    });
   }
   let edits = $state<Record<string, number>>({});
   let trainers = $state<Entry[]>([]);
@@ -748,7 +749,11 @@
     try {
       // Import dependencies into seasonal banks, or into a dedicated area's
       // one fixed bank using the season currently selected in the editor.
-      const previous = await invoke<number>("stamp_ground_chunk", {
+      const previous = await invoke<{
+        previousMatrix: number | null;
+        previousChunk: number;
+        currentChunk: number;
+      }>("stamp_ground_chunk", {
         zone: current,
         targetX,
         targetZ,
@@ -758,7 +763,12 @@
         season,
         reservedMatrixIds: matrixUndoReservations(),
       });
-      undo = [...undo.slice(-99), { t: "matrix", previous }];
+      undo = [...undo.slice(-99), {
+        t: "stamp",
+        targetX,
+        targetZ,
+        ...previous,
+      }];
       adding = null;
       picked = null;
       pickedProp = null;
@@ -1608,8 +1618,18 @@
         pickedProp = null;
         renderStamp++;
         await loadProps();
-      } else if (step.t === "matrix") {
-        await invoke("set_zone_matrix", { zone: current, matrix: step.previous });
+      } else if (step.t === "stamp") {
+        if (step.previousMatrix !== null) {
+          await invoke("set_zone_matrix", { zone: current, matrix: step.previousMatrix });
+        } else {
+          await invoke("restore_ground_chunk_pointer", {
+            zone: current,
+            targetX: step.targetX,
+            targetZ: step.targetZ,
+            expectedChunk: step.currentChunk,
+            previousChunk: step.previousChunk,
+          });
+        }
         picked = null;
         pickedProp = null;
         renderStamp++;
