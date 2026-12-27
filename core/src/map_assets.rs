@@ -83,6 +83,7 @@ fn ground_materials(bridge: &Bridge, zone: usize) -> Result<HashSet<String>, Err
 }
 
 fn seasonal_texture_sets_for_area(bridge: &Bridge, area: u16) -> Result<Vec<usize>, Error> {
+    let area = canonical_area(area);
     let area_file = bridge.source().read("a/0/1/3")
         .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
     let areas: Vec<u16> = if (2..AREA_SEASON_END).contains(&area) {
