@@ -75,7 +75,7 @@ export const GROUPS: Group[] = [
   {
     label: "World",
     items: [
-      { id: "world-map", label: "Overworld map", kind: "worldmap" },
+      { id: "world-map", label: "Januz Map Builder", kind: "worldmap" },
       { id: "scripts", label: "Scripts", kind: "scripts" },
       { id: "trainers", label: "Trainers", kind: "table", tables: ["trainers", "trainerParties"] },
       { id: "trainer-sprites", label: "Trainer front sprites", kind: "graphics", archive: 72 },
