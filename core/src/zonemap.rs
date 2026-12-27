@@ -587,10 +587,7 @@ pub struct GroundChunkStamp {
 /// The chunk is copied into a new NARC member and a private matrix is made
 /// for this zone, so other locations sharing the original matrix are safe.
 /// Returns the old matrix id for an undo operation.
-pub fn stamp_ground_chunk(
-    bridge: &Bridge,
-    stamp: GroundChunkStamp,
-) -> Result<u16, Error> {
+pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u16, Error> {
     let GroundChunkStamp {
         zone_id,
         target_x,

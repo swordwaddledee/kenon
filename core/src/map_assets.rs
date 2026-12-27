@@ -447,7 +447,8 @@ fn ground_chunk_missing_for_area(
                 .filter(|(texture, _)| texture == name)
                 .cloned()
                 .collect();
-            let result = crate::g3d::validate_btx0_dependencies(&bytes, std::slice::from_ref(name), &exact);
+            let result =
+                crate::g3d::validate_btx0_dependencies(&bytes, std::slice::from_ref(name), &exact);
             if let Err(reason) = result {
                 if exact.is_empty() {
                     missing.insert(name.clone());
