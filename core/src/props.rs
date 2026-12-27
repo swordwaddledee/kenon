@@ -336,6 +336,255 @@ pub fn prop_model_names(bridge: &Bridge, zone: usize) -> Result<Vec<(u16, String
         .collect())
 }
 
+
+/// A reusable model from any building set in the ROM. The source area is
+/// retained because model IDs are local to a building set, not global.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PropAsset {
+    pub source_area: u16,
+    pub model: u16,
+    pub name: String,
+    pub source_name: String,
+}
+
+#[derive(Clone, Copy)]
+struct BuildingLocation {
+    model_archive: u16,
+    model_member: usize,
+    texture_archive: u16,
+    texture_member: usize,
+}
+
+fn area_for_zone(bridge: &Bridge, zone: usize) -> Result<u16, Error> {
+    let headers = bridge.member(Member { arc: ZONE_HEADERS, index: 0 })?;
+    rd16(&headers, zone * 48 + 2).ok_or_else(|| Error::Missing(format!("zone {zone}")))
+}
+
+fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLocation, Error> {
+    let area_file = bridge.source().read("a/0/1/3")
+        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let rec = area_file.get(area as usize * 10..area as usize * 10 + 10)
+        .ok_or_else(|| Error::Missing(format!("area {area}")))?;
+    let indoor = rec[6] != 0;
+    let (model_archive, texture_archive) = if indoor {
+        (BUILDINGS_INDOOR, 176)
+    } else {
+        (BUILDINGS_OUTDOOR, 177)
+    };
+    let count = bridge.base_archive(model_archive)?.len();
+    let wanted = if area >= 0xD2 {
+        area as usize - 0xD2
+    } else if area >= 2 {
+        (area as usize - 2) / 4
+    } else {
+        0
+    };
+    let member = if wanted < count { wanted } else { 0 };
+    Ok(BuildingLocation {
+        model_archive,
+        model_member: member,
+        texture_archive,
+        texture_member: member,
+    })
+}
+
+fn texture_names(bridge: &Bridge, archive: u16, member: usize) -> Result<HashSet<String>, Error> {
+    let bytes = bridge.member(Member { arc: archive, index: member })?;
+    let mut names = HashSet::new();
+    for block in crate::g3d::find_tex0(&bytes) {
+        if let Some(tex) = crate::g3d::Tex0::parse(block) {
+            names.extend(tex.textures.into_iter().map(|t| t.name));
+        }
+    }
+    Ok(names)
+}
+
+struct ModelRecord {
+    id: u16,
+    name: String,
+    bytes: Vec<u8>,
+    textures: HashSet<String>,
+}
+
+fn model_records(bytes: &[u8]) -> Vec<ModelRecord> {
+    let count = bytes.get(2).copied().unwrap_or(0) as usize / 2;
+    (0..count).filter_map(|i| {
+        let def = rd32(bytes, 4 + i * 4)? as usize;
+        let file = rd32(bytes, 4 + (count + i) * 4)? as usize;
+        let id = rd16(bytes, def)?;
+        let size = rd32(bytes, file + 8)? as usize;
+        if size < 16 { return None; }
+        let model_bytes = bytes.get(file..file.checked_add(size)?)?.to_vec();
+        let model = crate::nsbmd::parse(&model_bytes)?;
+        let textures = model.materials.into_iter().filter_map(|m| m.texture).collect();
+        Some(ModelRecord { id, name: model.name, bytes: model_bytes, textures })
+    }).collect()
+}
+
+/// Models from every outdoor and indoor building set whose named material
+/// textures all exist in this map's building texture archive.
+pub fn prop_library(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Error> {
+    let target_area = area_for_zone(bridge, zone)?;
+    let target = building_location(bridge, target_area)?;
+    let available = texture_names(bridge, target.texture_archive, target.texture_member)?;
+    let area_file = bridge.source().read("a/0/1/3")
+        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let area_count = area_file.len() / 10;
+    let zones = crate::world::zones(bridge)?;
+    let mut names_by_area = BTreeMap::<u16, String>::new();
+    for z in zones.iter() {
+        let area = if (2..0xD2).contains(&z.area) { 2 + ((z.area - 2) / 4) * 4 } else { z.area };
+        names_by_area.entry(area).or_insert_with(|| z.name.clone());
+    }
+
+    let mut areas = std::collections::BTreeSet::new();
+    for area in (2..0xD2).step_by(4) { areas.insert(area); }
+    for area in 0xD2..area_count { areas.insert(area as u16); }
+    areas.insert(if (2..0xD2).contains(&target_area) {
+        2 + ((target_area - 2) / 4) * 4
+    } else { target_area });
+
+    let mut out = Vec::new();
+    for area in areas {
+        let Ok(location) = building_location(bridge, area) else { continue };
+        let Ok(set) = bridge.member(Member { arc: location.model_archive, index: location.model_member }) else { continue };
+        let source_name = names_by_area.get(&area).cloned().unwrap_or_else(|| format!("Area {area}"));
+        for model in model_records(&set) {
+            if model.textures.iter().all(|name| available.contains(name)) {
+                out.push(PropAsset {
+                    source_area: area,
+                    model: model.id,
+                    name: model.name,
+                    source_name: source_name.clone(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source_area.cmp(&b.source_area)).then_with(|| a.model.cmp(&b.model)));
+    Ok(out)
+}
+
+/// Returns the models and their names for an area, used to keep existing
+/// placed object IDs stable when the map's area theme is changed.
+pub fn prop_model_names_for_area(bridge: &Bridge, area: u16) -> Result<Vec<(u16, String)>, Error> {
+    let location = building_location(bridge, area)?;
+    let bytes = bridge.member(Member { arc: location.model_archive, index: location.model_member })?;
+    Ok(model_records(&bytes).into_iter().map(|m| (m.id, m.name)).collect())
+}
+
+/// Add a model from another area to this map's building set. The model is
+/// copied only when every material texture name is already present in the
+/// destination texture archive. Its model ID is reassigned to a free ID so
+/// existing objects are never redirected accidentally.
+pub fn import_prop_model(
+    bridge: &Bridge,
+    zone: usize,
+    source_area: u16,
+    source_model: u16,
+) -> Result<u16, Error> {
+    let source_location = building_location(bridge, source_area)?;
+    let target_area = area_for_zone(bridge, zone)?;
+    let target_location = building_location(bridge, target_area)?;
+    let source_set = bridge.member(Member {
+        arc: source_location.model_archive,
+        index: source_location.model_member,
+    })?;
+    let target_set = bridge.member(Member {
+        arc: target_location.model_archive,
+        index: target_location.model_member,
+    })?;
+    let target_textures = texture_names(
+        bridge,
+        target_location.texture_archive,
+        target_location.texture_member,
+    )?;
+    let source = model_records(&source_set).into_iter()
+        .find(|m| m.id == source_model)
+        .ok_or_else(|| Error::Missing(format!("model {source_model} in area {source_area}")))?;
+    if !source.textures.iter().all(|name| target_textures.contains(name)) {
+        return Err(Error::BadPath(format!(
+            "{} cannot be imported: the destination texture set is missing one or more named textures",
+            source.name
+        )));
+    }
+
+    let existing = model_records(&target_set);
+    if let Some(found) = existing.iter().find(|m| m.bytes == source.bytes) {
+        return Ok(found.id);
+    }
+    let used: HashSet<u16> = existing.iter().map(|m| m.id).collect();
+    let new_id = (1u32..=u16::MAX as u32)
+        .map(|id| id as u16)
+        .find(|id| !used.contains(id))
+        .ok_or_else(|| Error::BadPath("the destination building set has no free model IDs".into()))?;
+    let updated = append_model_set(&target_set, new_id, &source.bytes)?;
+    crate::catalog::write_member(
+        bridge,
+        Member {
+            arc: target_location.model_archive,
+            index: target_location.model_member,
+        },
+        &updated,
+    )?;
+    Ok(new_id)
+}
+
+/// The building-set member stores 2*n in byte 2, followed by n definition
+/// offsets and n BMD0 offsets. Inserting one table entry grows that offset
+/// table by eight bytes, so every old absolute offset is advanced by eight.
+fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error> {
+    let doubled = *set.get(2).ok_or_else(|| Error::Format("building set has no model count".into()))? as usize;
+    if doubled % 2 != 0 {
+        return Err(Error::Format("building set model count is not even".into()));
+    }
+    let count = doubled / 2;
+    if count >= 127 {
+        return Err(Error::BadPath("this building set cannot hold another model record".into()));
+    }
+    let old_header = 4 + count * 8;
+    if set.len() < old_header {
+        return Err(Error::Format("building set offset table is truncated".into()));
+    }
+    let defs = (0..count).map(|i| rd32(set, 4 + i * 4)
+        .ok_or_else(|| Error::Format("building set definition offset is missing".into())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let files = (0..count).map(|i| rd32(set, 4 + (count + i) * 4)
+        .ok_or_else(|| Error::Format("building set model offset is missing".into())))
+        .collect::<Result<Vec<_>, _>>()?;
+    if defs.iter().chain(files.iter()).any(|&offset| offset as usize < old_header || offset as usize >= set.len()) {
+        return Err(Error::Format("building set contains an invalid model offset".into()));
+    }
+
+    let new_count = count + 1;
+    let new_header = 4 + new_count * 8;
+    let old_data = &set[old_header..];
+    let new_def = new_header + old_data.len();
+    let after_def = new_def + 2;
+    let new_file = (after_def + 3) & !3;
+    let mut out = Vec::with_capacity(new_file + model.len());
+    out.resize(new_header, 0);
+    out[..4].copy_from_slice(&set[..4]);
+    out[2] = (new_count * 2) as u8;
+
+    for (i, offset) in defs.iter().enumerate() {
+        out[4 + i * 4..8 + i * 4].copy_from_slice(&(offset + 8).to_le_bytes());
+    }
+    out[4 + count * 4..8 + count * 4].copy_from_slice(&(new_def as u32).to_le_bytes());
+    for (i, offset) in files.iter().enumerate() {
+        let at = 4 + (new_count + i) * 4;
+        out[at..at + 4].copy_from_slice(&(offset + 8).to_le_bytes());
+    }
+    let new_file_slot = 4 + (new_count + count) * 4;
+    out[new_file_slot..new_file_slot + 4].copy_from_slice(&(new_file as u32).to_le_bytes());
+
+    out.extend_from_slice(old_data);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.resize(new_file, 0);
+    out.extend_from_slice(model);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
