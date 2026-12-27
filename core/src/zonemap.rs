@@ -290,6 +290,43 @@ pub fn resize_zone(
     }
     let min_x = owned.iter().map(|p| p.0).min().unwrap_or(0);
     let min_z = owned.iter().map(|p| p.1).min().unwrap_or(0);
+    let old_max_x = owned.iter().map(|p| p.0).max().unwrap_or(min_x);
+    let old_max_z = owned.iter().map(|p| p.1).max().unwrap_or(min_z);
+    let old_width = old_max_x + 1 - min_x;
+    let old_height = old_max_z + 1 - min_z;
+
+    // Keep the current matrix offset so the zone's event coordinates and
+    // header spawn position remain in the same coordinate system.
+    let matrix_width = min_x.checked_add(width_chunks)
+        .ok_or_else(|| Error::BadPath("map matrix width overflows".into()))?;
+    let matrix_height = min_z.checked_add(height_chunks)
+        .ok_or_else(|| Error::BadPath("map matrix height overflows".into()))?;
+    if matrix_width > MAX_CHUNKS || matrix_height > MAX_CHUNKS {
+        return Err(Error::BadPath(format!(
+            "this map's existing matrix offset leaves room for at most {}x{} chunks",
+            MAX_CHUNKS.saturating_sub(min_x), MAX_CHUNKS.saturating_sub(min_z)
+        )));
+    }
+
+    // Do not let a smaller footprint strand an NPC, warp, sign or trigger.
+    if width_chunks < old_width || height_chunks < old_height {
+        let current_map = zone_map(bridge, zone_id)?;
+        let new_width = (width_chunks * CHUNK_TILES) as i32;
+        let new_height = (height_chunks * CHUNK_TILES) as i32;
+        for event in &current_map.events {
+            if event.x < 0 || event.z < 0 {
+                continue; // Rail-position events do not use the tile grid.
+            }
+            let right = event.x.saturating_add(event.w.max(1));
+            let bottom = event.z.saturating_add(event.h.max(1));
+            if right > new_width || bottom > new_height {
+                return Err(Error::BadPath(format!(
+                    "cannot shrink this map: {} event {} would fall outside the new footprint",
+                    event.kind, event.index + 1
+                )));
+            }
+        }
+    }
 
     // A valid 32x32 mesh is required for every output cell. Search the
     // current map for one, rather than guessing an asset from another area.
@@ -310,20 +347,22 @@ pub fn resize_zone(
     ))?;
     let empty_template = chunk_without_objects(&template)?;
 
-    let cell_count = width_chunks.checked_mul(height_chunks)
-        .ok_or_else(|| Error::BadPath("map chunk count overflows".into()))?;
+    let cell_count = matrix_width.checked_mul(matrix_height)
+        .ok_or_else(|| Error::BadPath("map matrix cell count overflows".into()))?;
     let matrix_len = 8usize.checked_add(cell_count.checked_mul(4)
         .ok_or_else(|| Error::BadPath("map matrix size overflows".into()))?)
         .ok_or_else(|| Error::BadPath("map matrix size overflows".into()))?;
     let mut matrix_bytes = vec![0u8; matrix_len];
+    // 0xFFFFFFFF is the game's empty-cell marker; zero would point at chunk 0.
+    matrix_bytes[8..].fill(0xFF);
     // Mode 0 is a private, single-zone matrix: it contains only chunk IDs.
     // Keep the reserved word from the previous matrix where possible.
     if let Some(reserved) = rd16(&old_bytes, 2) {
         matrix_bytes[2..4].copy_from_slice(&reserved.to_le_bytes());
     }
     matrix_bytes[0..2].copy_from_slice(&0u16.to_le_bytes());
-    matrix_bytes[4..6].copy_from_slice(&(width_chunks as u16).to_le_bytes());
-    matrix_bytes[6..8].copy_from_slice(&(height_chunks as u16).to_le_bytes());
+    matrix_bytes[4..6].copy_from_slice(&(matrix_width as u16).to_le_bytes());
+    matrix_bytes[6..8].copy_from_slice(&(matrix_height as u16).to_le_bytes());
 
     // Build a source lookup in zone-local coordinates. Cells are copied
     // independently even when the source ROM reused a chunk in many places.
@@ -344,8 +383,11 @@ pub fn resize_zone(
         ));
     }
     let mut next_chunk = next_archive_member(bridge, CHUNKS)?;
-    for cell in 0..cell_count {
-        let chunk_bytes = match sources.get(&cell).copied() {
+    for local_z in 0..height_chunks {
+        for local_x in 0..width_chunks {
+            let local_cell = local_z * width_chunks + local_x;
+            let matrix_cell = (min_z + local_z) * matrix_width + min_x + local_x;
+            let chunk_bytes = match sources.get(&local_cell).copied() {
             Some(source) => {
                 let bytes = bridge.member(Member { arc: CHUNKS, index: source })?;
                 let Some((_, w, h)) = chunk_grid(&bytes) else {
@@ -374,8 +416,9 @@ pub fn resize_zone(
             Member { arc: CHUNKS, index: chunk_id },
             &chunk_bytes,
         )?;
-        let at = 8 + cell * 4;
-        matrix_bytes[at..at + 4].copy_from_slice(&(chunk_id as u32).to_le_bytes());
+            let at = 8 + matrix_cell * 4;
+            matrix_bytes[at..at + 4].copy_from_slice(&(chunk_id as u32).to_le_bytes());
+        }
     }
 
     crate::catalog::write_member(
