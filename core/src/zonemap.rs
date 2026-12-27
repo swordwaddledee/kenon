@@ -188,6 +188,14 @@ pub(crate) fn chunk_object_span(bytes: &[u8]) -> Result<(usize, usize, usize), E
     if start.checked_add(4).is_none_or(|v| v > end) || end > bytes.len() {
         return Err(Error::Format("map chunk object section is out of bounds".into()));
     }
+    let count = rd32(bytes, start)
+        .ok_or_else(|| Error::Format("map chunk object count is missing".into()))? as usize;
+    let record_bytes = count.checked_mul(16)
+        .and_then(|size| start.checked_add(4)?.checked_add(size))
+        .ok_or_else(|| Error::Format("map chunk object list size overflows".into()))?;
+    if record_bytes > end {
+        return Err(Error::Format("map chunk object list is truncated".into()));
+    }
     Ok((n, start, end))
 }
 
