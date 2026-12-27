@@ -75,6 +75,8 @@
     model: number;
     name: string;
     sourceName: string;
+    compatible: boolean;
+    missingTextures: string[];
   }
   interface MessageRef {
     bank: number;
@@ -527,8 +529,9 @@
       placed = list;
       modelNames = Object.fromEntries(names);
       propLibrary = library;
-      if (newAssetKey === null || !propLibrary.some((p) => assetKey(p) === newAssetKey)) {
-        newAssetKey = propLibrary.length ? assetKey(propLibrary[0]) : null;
+      if (newAssetKey === null || !propLibrary.some((p) => p.compatible && assetKey(p) === newAssetKey)) {
+        const firstCompatible = propLibrary.find((p) => p.compatible);
+        newAssetKey = firstCompatible ? assetKey(firstCompatible) : null;
       }
       loadPropInfo(list.map((q) => q.model));
     } catch {
@@ -1898,7 +1901,9 @@
   const assetKey = (p: PropAsset) => p.sourceArea * 65536 + p.model;
   const propAssetThumb = (key: number) =>
     asset(`propasset/${Math.floor(key / 65536)}/${key % 65536}?px=64`);
-  const objectOptions = $derived(propLibrary.map((p) => {
+  const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.compatible));
+  const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.compatible));
+  const objectOptions = $derived(compatiblePropLibrary.map((p) => {
     const key = assetKey(p);
     const [label] = objectBase(p.name);
     return [key, `${label || p.name} · ${p.sourceName} (${p.model})`] as [number, string];
@@ -2039,17 +2044,33 @@
         {/each}
       {/if}
       {#if adding === "prop"}
-        <h3>Compatible objects</h3>
-        {#if propLibrary.length}
+        <h3>Object library</h3>
+        {#if compatiblePropLibrary.length}
           <SearchSelect
             bind:value={newAssetKey}
             options={objectOptions}
             icon={propAssetThumb}
-            label="Search all compatible objects"
+            label="Search compatible objects"
           />
-          <p class="muted small">{propLibrary.length} models available from matching indoor and outdoor asset sets. Models are copied into this map's set with a free ID.</p>
+          <p class="muted small">{compatiblePropLibrary.length} models can be used now. Their source textures are already present and decodable in this environment. Imported models receive a new free ID, so existing placements are not redirected.</p>
         {:else}
-          <p class="muted small">No compatible models were found for this environment. Choose another compatible environment or add its texture dependencies first.</p>
+          <p class="muted small">No objects are currently compatible with this environment. Choose another compatible environment to expose a different asset set.</p>
+        {/if}
+        {#if unavailablePropLibrary.length}
+          <details class="asset-availability">
+            <summary>{unavailablePropLibrary.length} other models need different textures</summary>
+            <ul>
+              {#each unavailablePropLibrary.slice(0, 30) as p (`${p.sourceArea}:${p.model}`)}
+                <li>
+                  <strong>{p.name || `Model ${p.model}`}</strong>
+                  <span class="muted"> · {p.sourceName} · missing {p.missingTextures.slice(0, 3).join(", ")}{p.missingTextures.length > 3 ? "…" : ""}</span>
+                </li>
+              {/each}
+            </ul>
+            {#if unavailablePropLibrary.length > 30}
+              <p class="muted small">Showing 30 of {unavailablePropLibrary.length}. Switching to a compatible environment may make more available.</p>
+            {/if}
+          </details>
         {/if}
       {/if}
       {#if painting}
@@ -3183,6 +3204,26 @@
   }
   .tool-hint {
     margin: 0.5rem 0 0;
+  }
+  .asset-availability {
+    font-size: 0.78rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .asset-availability summary {
+    cursor: pointer;
+    color: var(--muted);
+  }
+  .asset-availability ul {
+    list-style: none;
+    margin: 0.4rem 0;
+    padding: 0;
+    max-height: 12rem;
+    overflow: auto;
+  }
+  .asset-availability li {
+    padding: 0.2rem 0;
+    border-bottom: 1px solid var(--outline);
   }
   .kind:hover,
   .sprite-pick:hover {
