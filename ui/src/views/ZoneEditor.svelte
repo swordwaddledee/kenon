@@ -547,9 +547,10 @@
         const firstCompatible = propLibrary.find((p) => p.compatible);
         newAssetKey = firstCompatible ? assetKey(firstCompatible) : null;
       }
-      if (newGroundKey === null || !groundLibrary.some((p) => p.compatible && groundAssetKey(p) === newGroundKey)) {
-        const firstGround = groundLibrary.find((p) => p.compatible);
-        newGroundKey = firstGround ? groundAssetKey(firstGround) : null;
+      const selectedGround = newGroundKey === null ? null : groundLibrary[newGroundKey];
+      if (!selectedGround?.compatible) {
+        const firstGround = groundLibrary.findIndex((p) => p.compatible);
+        newGroundKey = firstGround >= 0 ? firstGround : null;
       }
       loadPropInfo(list.map((q) => q.model));
     } catch {
@@ -685,10 +686,9 @@
 
   async function stampGround(p: Pt) {
     if (newGroundKey === null || !map) return;
-    const sourceZone = Math.floor(newGroundKey / 65536);
-    const local = newGroundKey % 65536;
-    const sourceX = Math.floor(local / 256);
-    const sourceZ = local % 256;
+    const source = groundLibrary[newGroundKey];
+    if (!source?.compatible) return;
+    const { sourceZone, sourceX, sourceZ } = source;
     const targetX = Math.floor(p.x / 32);
     const targetZ = Math.floor(p.z / 32);
     busy = true;
@@ -1961,15 +1961,16 @@
   });
   const painting = $derived(tool !== "select");
   const assetKey = (p: PropAsset) => p.sourceArea * 65536 + p.model;
-  const groundAssetKey = (p: GroundAsset) => p.sourceZone * 65536 + p.sourceX * 256 + p.sourceZ;
   const propAssetThumb = (key: number) =>
     asset(`propasset/${Math.floor(key / 65536)}/${key % 65536}?px=64`);
-  const groundAssetThumb = (key: number) =>
-    asset(`maprender/${Math.floor(key / 65536)}?px=2`);
   const compatibleGroundLibrary = $derived(groundLibrary.filter((p) => p.compatible));
   const unavailableGroundLibrary = $derived(groundLibrary.filter((p) => !p.compatible));
   const groundOptions = $derived(compatibleGroundLibrary.map((p) => [
-    groundAssetKey(p),
+    groundLibrary.findIndex((candidate) =>
+      candidate.sourceZone === p.sourceZone &&
+      candidate.sourceX === p.sourceX &&
+      candidate.sourceZ === p.sourceZ
+    ),
     `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}`,
   ] as [number, string]));
   const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.compatible));
@@ -2120,7 +2121,6 @@
           <SearchSelect
             bind:value={newGroundKey}
             options={groundOptions}
-            icon={groundAssetThumb}
             label="Search compatible ground chunks"
           />
           <p class="muted small">{compatibleGroundLibrary.length} full 32 × 32 ground chunks can be stamped into this map. The source mesh, texture UVs, and gameplay tile attributes travel together.</p>
