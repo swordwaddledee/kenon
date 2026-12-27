@@ -507,7 +507,9 @@
     } catch (err) {
       if (zone === current) {
         mapThemes = [];
-        themeArea = selectedArea;
+        themeArea = selectedArea >= 2 && selectedArea < 0xD2
+        ? 2 + Math.floor((selectedArea - 2) / 4) * 4
+        : selectedArea;
         error = `Could not load compatible map environments: ${String(err)}`;
       }
     }
@@ -1574,6 +1576,11 @@
         await invoke("set_zone_matrix", { zone: current, matrix: step.previous });
         picked = null;
         pickedProp = null;
+        renderStamp++;
+        await load();
+      } else if (step.t === "theme") {
+        await invoke("set_map_theme", { zone: current, area: step.previous });
+        themeArea = step.previous;
         renderStamp++;
         await load();
       } else if (step.t === "theme") {
