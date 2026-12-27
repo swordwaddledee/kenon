@@ -2366,7 +2366,14 @@
           {#if boxing}
             <div class="sel box" style="left: {boxing.x * scale}px; top: {boxing.z * scale}px; width: {boxing.w * scale}px; height: {boxing.h * scale}px"></div>
           {/if}
-          {#if hover && (painting || adding)}
+          {#if hover && adding === "ground" && map}
+            {@const chunkX = Math.floor(hover.x / 32) * 32}
+            {@const chunkZ = Math.floor(hover.z / 32) * 32}
+            <div
+              class="cursor ground-cursor"
+              style="left: {chunkX * scale}px; top: {chunkZ * scale}px; width: {Math.min(32, map.width - chunkX) * scale}px; height: {Math.min(32, map.height - chunkZ) * scale}px"
+            ></div>
+          {:else if hover && (painting || adding)}
             <div class="cursor" style="left: {hover.x * scale}px; top: {hover.z * scale}px; width: {scale}px; height: {scale}px"></div>
           {/if}
         </div>
@@ -3472,6 +3479,10 @@
     pointer-events: none;
     border: 2px solid var(--gold);
     z-index: 2;
+  }
+  .ground-cursor {
+    border-style: dashed;
+    background: color-mix(in srgb, var(--gold) 14%, transparent);
   }
   .tip {
     position: absolute;
