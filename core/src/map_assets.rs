@@ -39,20 +39,21 @@ pub fn canonical_area(area: u16) -> u16 {
 }
 
 fn texture_names(bridge: &Bridge, set: usize) -> Result<HashSet<String>, Error> {
-    let bytes = bridge.member(Member { arc: GROUND_TEXTURES, index: set })?;
-    let mut names = HashSet::new();
-    for block in crate::g3d::find_tex0(&bytes) {
-        if let Some(tex) = crate::g3d::Tex0::parse(block) {
-            // A name alone is not enough: make sure the texture payload and
-            // a usable palette are present, just as the renderer will decode it.
-            for (index, info) in tex.textures.iter().enumerate() {
-                if tex.decode(index).is_some() {
-                    names.insert(info.name.clone());
+    let key = format!("map-asset-textures/{GROUND_TEXTURES}/{set}");
+    bridge.cached(&key, || {
+        let bytes = bridge.member(Member { arc: GROUND_TEXTURES, index: set })?;
+        let mut names = HashSet::new();
+        for block in crate::g3d::find_tex0(&bytes) {
+            if let Some(tex) = crate::g3d::Tex0::parse(block) {
+                for (index, info) in tex.textures.iter().enumerate() {
+                    if tex.decode(index).is_some() {
+                        names.insert(info.name.clone());
+                    }
                 }
             }
         }
-    }
-    Ok(names)
+        Ok(names)
+    }).map(|names| names.as_ref().clone())
 }
 
 /// Texture names referenced by the current zone's ground chunk models.
@@ -100,6 +101,12 @@ pub struct MapTheme {
 /// Every area environment in the ROM, annotated for this map. Incompatible
 /// themes remain visible to explain why they cannot safely be applied.
 pub fn themes(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error> {
+    let key = format!("map-asset-themes/{zone}");
+    bridge.cached(&key, || themes_uncached(bridge, zone))
+        .map(|themes| themes.as_ref().clone())
+}
+
+fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error> {
     let headers = bridge.member(Member { arc: ZONE_HEADERS, index: 0 })?;
     let current = rd16(&headers, zone * ZONE_RECORD + 2)
         .ok_or_else(|| Error::Missing(format!("zone {zone}")))?;
@@ -190,11 +197,6 @@ pub fn themes(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error> {
             Err(e) => reason.push(format!("building set is unavailable: {e}")),
         }
 
-        let current_canonical = canonical_area(current);
-        if area == current_canonical && reason.is_empty() {
-            // Keep the current choice selectable even if a ROM has a
-            // malformed optional seasonal record that the renderer skips.
-        }
         let used_by = labels.get(&area).cloned().unwrap_or_default();
         let name = if used_by.is_empty() {
             format!("Area {area}")
