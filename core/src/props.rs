@@ -351,6 +351,12 @@ pub struct PropAsset {
     /// An existing environment which supports the current map and this model.
     pub environment_area: Option<u16>,
     pub compatible: bool,
+    /// Every required model texture exists and decodes in the source bank.
+    pub importable: bool,
+    /// Textures that will be added to the current map's building texture bank.
+    pub requires_texture_import: Vec<String>,
+    /// Required textures absent even from the source model's own bank.
+    pub missing_source_textures: Vec<String>,
     pub missing_textures: Vec<String>,
 }
 
@@ -494,7 +500,21 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
         let Ok(location) = building_location(bridge, area) else { continue };
         let Ok(set) = bridge.member(Member { arc: location.model_archive, index: location.model_member }) else { continue };
         let source_name = names_by_area.get(&area).cloned().unwrap_or_else(|| format!("Area {area}"));
+        let source_textures = texture_names(
+            bridge,
+            location.texture_archive,
+            location.texture_member,
+        ).unwrap_or_default();
         for model in model_records(&set) {
+            let missing_source_textures: Vec<String> = {
+                let mut missing: Vec<String> = model.textures.iter()
+                    .filter(|name| !source_textures.contains(*name))
+                    .cloned()
+                    .collect();
+                missing.sort();
+                missing.dedup();
+                missing
+            };
             let missing_current: Vec<String> = {
                 let mut missing: Vec<String> = model.textures.iter()
                     .filter(|name| !current_textures.contains(*name))
@@ -520,6 +540,9 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 source_name: source_name.clone(),
                 environment_area,
                 compatible: environment_area.is_some(),
+                importable: missing_source_textures.is_empty(),
+                requires_texture_import: missing_current.clone(),
+                missing_source_textures,
                 missing_textures: if environment_area.is_some() {
                     Vec::new()
                 } else {
@@ -609,40 +632,65 @@ pub fn import_prop_model(
         arc: target_location.model_archive,
         index: target_location.model_member,
     })?;
-    let target_textures = texture_names(
-        bridge,
-        target_location.texture_archive,
-        target_location.texture_member,
-    )?;
     let source = model_records(&source_set).into_iter()
         .find(|m| m.id == source_model)
         .ok_or_else(|| Error::Missing(format!("model {source_model} in area {source_area}")))?;
-    if !source.textures.iter().all(|name| target_textures.contains(name)) {
-        return Err(Error::BadPath(format!(
-            "{} cannot be imported: the destination texture set is missing one or more named textures",
-            source.name
-        )));
-    }
+    let source_texture_bank = bridge.member(Member {
+        arc: source_location.texture_archive,
+        index: source_location.texture_member,
+    })?;
+    let target_texture_member = Member {
+        arc: target_location.texture_archive,
+        index: target_location.texture_member,
+    };
+    let target_texture_bank = bridge.member(target_texture_member)?;
+    let mut required: Vec<String> = source.textures.iter().cloned().collect();
+    required.sort();
+    let merged_textures = crate::g3d::merge_btx0(
+        &target_texture_bank,
+        &source_texture_bank,
+        &required,
+    ).map_err(Error::BadPath)?;
 
+    // Prepare the model-set change before writing either resource. Texture
+    // dependencies are written first so a visible model never points at a
+    // texture bank that has not yet been updated.
     let existing = model_records(&target_set);
-    if let Some(found) = existing.iter().find(|m| m.bytes == source.bytes) {
-        return Ok(found.id);
+    let existing_id = existing.iter().find(|m| m.bytes == source.bytes).map(|m| m.id);
+    let updated_model_set = if existing_id.is_none() {
+        let used: HashSet<u16> = existing.iter().map(|m| m.id).collect();
+        let new_id = (1u32..=u16::MAX as u32)
+            .map(|id| id as u16)
+            .find(|id| !used.contains(id))
+            .ok_or_else(|| Error::BadPath("the destination building set has no free model IDs".into()))?;
+        Some((new_id, append_model_set(&target_set, new_id, &source.bytes)?))
+    } else {
+        None
+    };
+
+    if let Some(updated) = &merged_textures {
+        crate::catalog::write_member(bridge, target_texture_member, updated)?;
     }
-    let used: HashSet<u16> = existing.iter().map(|m| m.id).collect();
-    let new_id = (1u32..=u16::MAX as u32)
-        .map(|id| id as u16)
-        .find(|id| !used.contains(id))
-        .ok_or_else(|| Error::BadPath("the destination building set has no free model IDs".into()))?;
-    let updated = append_model_set(&target_set, new_id, &source.bytes)?;
-    crate::catalog::write_member(
-        bridge,
-        Member {
-            arc: target_location.model_archive,
-            index: target_location.model_member,
-        },
-        &updated,
-    )?;
-    Ok(new_id)
+    if let Some((new_id, updated)) = &updated_model_set {
+        if let Err(error) = crate::catalog::write_member(
+            bridge,
+            Member {
+                arc: target_location.model_archive,
+                index: target_location.model_member,
+            },
+            updated,
+        ) {
+            if merged_textures.is_some() {
+                // Best-effort rollback: do not leave newly appended texture
+                // resources behind when the model-set write itself fails.
+                let _ = crate::catalog::write_member(bridge, target_texture_member, &target_texture_bank);
+            }
+            return Err(error);
+        }
+        Ok(*new_id)
+    } else {
+        Ok(existing_id.expect("the existing model id was checked above"))
+    }
 }
 
 /// The building-set member stores 2*n in byte 2, followed by n definition

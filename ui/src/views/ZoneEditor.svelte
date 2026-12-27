@@ -77,6 +77,9 @@
     sourceName: string;
     environmentArea: number | null;
     compatible: boolean;
+    importable: boolean;
+    requiresTextureImport: string[];
+    missingSourceTextures: string[];
     missingTextures: string[];
   }
   interface GroundAsset {
@@ -550,9 +553,9 @@
       modelNames = Object.fromEntries(names);
       propLibrary = library;
       groundLibrary = grounds;
-      if (newAssetKey === null || !propLibrary.some((p) => p.compatible && assetKey(p) === newAssetKey)) {
-        const firstCompatible = propLibrary.find((p) => p.compatible);
-        newAssetKey = firstCompatible ? assetKey(firstCompatible) : null;
+      if (newAssetKey === null || !propLibrary.some((p) => p.importable && assetKey(p) === newAssetKey)) {
+        const firstImportable = propLibrary.find((p) => p.importable);
+        newAssetKey = firstImportable ? assetKey(firstImportable) : null;
       }
       const selectedGround = newGroundKey === null ? null : groundLibrary[newGroundKey];
       if (!selectedGround?.compatible) {
@@ -663,15 +666,12 @@
   async function addProp(p: Pt) {
     if (newAssetKey === null || busy) return;
     const chosen = propLibrary.find((asset) => assetKey(asset) === newAssetKey);
-    if (!chosen?.compatible || chosen.environmentArea === null) return;
-    const previousArea = map?.zone.area ?? themeArea ?? chosen.environmentArea;
-    const switchArea = chosen.environmentArea !== canonicalArea(previousArea);
+    if (!chosen?.importable) return;
     busy = true;
+    error = null;
     try {
-      if (switchArea) {
-        await invoke("set_map_theme", { zone: current, area: chosen.environmentArea });
-        themeArea = chosen.environmentArea;
-      }
+      // The core importer copies any missing named textures and palettes into
+      // this map's building bank; the selected environment is left unchanged.
       const model = await invoke<number>("import_prop_model", {
         zone: current,
         sourceArea: chosen.sourceArea,
@@ -685,10 +685,7 @@
         y: 0,
         rot: 0,
       });
-      const changes: Step[] = [];
-      if (switchArea) changes.push({ t: "theme", previous: previousArea });
-      changes.push({ t: "addProp", chunk, index });
-      undo = [...undo.slice(-99), ...changes];
+      undo = [...undo.slice(-99), { t: "addProp", chunk, index }];
       play("decide");
       adding = null;
       onSaved();
@@ -698,11 +695,6 @@
       pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
       picked = null;
     } catch (err) {
-      if (switchArea) {
-        await invoke("set_map_theme", { zone: current, area: previousArea }).catch(() => {});
-        themeArea = canonicalArea(previousArea);
-        await load();
-      }
       error = String(err);
     } finally {
       busy = false;
@@ -2020,15 +2012,15 @@
     ),
     `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}${p.environmentArea !== themeArea ? ` · switch to ${themeLabel(p.environmentArea!)}` : ""}`,
   ] as [number, string]));
-  const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.compatible));
-  const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.compatible));
+  const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.importable));
+  const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.importable));
   const objectOptions = $derived(compatiblePropLibrary.map((p) => {
     const key = assetKey(p);
     const [label] = objectBase(p.name);
-    const environment = p.environmentArea !== themeArea
-      ? ` · switch to ${themeLabel(p.environmentArea!)}`
+    const textureHint = p.requiresTextureImport.length
+      ? ` · imports ${p.requiresTextureImport.length} texture(s)`
       : "";
-    return [key, `${label || p.name} · ${p.sourceName} (${p.model})${environment}`] as [number, string];
+    return [key, `${label || p.name} · ${p.sourceName} (${p.model})${textureHint}`] as [number, string];
   }));
   const tipLeft = $derived(Math.min(mouse.x + 14, (stage?.clientWidth ?? 9999) - 190));
   const stageCursor = $derived(adding ? "copy" : painting ? "crosshair" : "default");
@@ -2202,25 +2194,25 @@
             bind:value={newAssetKey}
             options={objectOptions}
             icon={propAssetThumb}
-            label="Search compatible objects"
+            label="Search importable objects"
           />
-          <p class="muted small">{compatiblePropLibrary.length} models can be used now. Their source textures are already present and decodable in this environment. Imported models receive a new free ID, so existing placements are not redirected.</p>
+          <p class="muted small">{compatiblePropLibrary.length} models can be imported without changing this map's environment. Missing named textures and palettes are copied into its building texture bank. Imported models receive a new free ID, so existing placements are not redirected.</p>
         {:else}
-          <p class="muted small">No objects are currently compatible with this environment. Choose another compatible environment to expose a different asset set.</p>
+          <p class="muted small">No models have a complete, readable source texture set for import.</p>
         {/if}
         {#if unavailablePropLibrary.length}
           <details class="asset-availability">
-            <summary>{unavailablePropLibrary.length} other models need different textures</summary>
+            <summary>{unavailablePropLibrary.length} models have unresolved source textures</summary>
             <ul>
               {#each unavailablePropLibrary.slice(0, 30) as p (`${p.sourceArea}:${p.model}`)}
                 <li>
                   <strong>{p.name || `Model ${p.model}`}</strong>
-                  <span class="muted"> · {p.sourceName} · missing {p.missingTextures.slice(0, 3).join(", ")}{p.missingTextures.length > 3 ? "…" : ""}</span>
+                  <span class="muted"> · {p.sourceName} · missing from source bank: {p.missingSourceTextures.slice(0, 3).join(", ")}{p.missingSourceTextures.length > 3 ? "…" : ""}</span>
                 </li>
               {/each}
             </ul>
             {#if unavailablePropLibrary.length > 30}
-              <p class="muted small">Showing 30 of {unavailablePropLibrary.length}. Switching to a compatible environment may make more available.</p>
+              <p class="muted small">Showing 30 of {unavailablePropLibrary.length}. These models cannot be merged until their source bank dependencies are resolved.</p>
             {/if}
           </details>
         {/if}

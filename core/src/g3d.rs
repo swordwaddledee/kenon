@@ -166,6 +166,8 @@ pub struct TextureInfo {
     pub color0: bool,
     #[serde(skip)]
     offset: usize,
+    #[serde(skip)]
+    record: [u8; 8],
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -174,6 +176,8 @@ pub struct PaletteInfo {
     pub name: String,
     #[serde(skip)]
     offset: usize,
+    #[serde(skip)]
+    record: [u8; 4],
 }
 
 /// A parsed TEX0 block.
@@ -196,28 +200,34 @@ impl<'a> Tex0<'a> {
         }
         let td = dict(block, 0x3C)?;
         let pd = dict(block, 0x3C + td.size)?;
+        if td.entry != 8 || pd.entry != 4 {
+            return None;
+        }
         let textures = (0..td.count)
-            .filter(|_| td.entry == 8)
             .map(|i| {
-                let r = &td.records[i * 8..i * 8 + 8];
+                let r: [u8; 8] = td.records[i * 8..i * 8 + 8].try_into().ok()?;
                 let params = u16::from_le_bytes([r[2], r[3]]);
-                TextureInfo {
+                Some(TextureInfo {
                     name: td.name(i),
                     offset: u16::from_le_bytes([r[0], r[1]]) as usize * 8,
                     width: 8 << ((params >> 4) & 7),
                     height: 8 << ((params >> 7) & 7),
                     format: Format::from_code(params >> 10),
                     color0: (params >> 13) & 1 != 0,
-                }
+                    record: r,
+                })
             })
-            .collect();
+            .collect::<Option<Vec<_>>>()?;
         let palettes = (0..pd.count)
-            .filter(|_| pd.entry == 4)
-            .map(|i| PaletteInfo {
-                name: pd.name(i),
-                offset: u16::from_le_bytes([pd.records[i * 4], pd.records[i * 4 + 1]]) as usize * 8,
+            .map(|i| {
+                let r: [u8; 4] = pd.records[i * 4..i * 4 + 4].try_into().ok()?;
+                Some(PaletteInfo {
+                    name: pd.name(i),
+                    offset: u16::from_le_bytes([r[0], r[1]]) as usize * 8,
+                    record: r,
+                })
             })
-            .collect();
+            .collect::<Option<Vec<_>>>()?;
         Some(Tex0 {
             textures,
             palettes,
@@ -253,6 +263,354 @@ impl<'a> Tex0<'a> {
             .or_else(|| self.palettes.first())
             .and_then(|p| decode(t, texel, pal_at(p)))
     }
+}
+
+
+/// Strictly locate the one TEX0 block in a Black/White BTX0 texture bank.
+fn btx0_tex0(data: &[u8]) -> Result<&[u8], String> {
+    if data.get(..4) != Some(b"BTX0") {
+        return Err("texture member is not a BTX0 container".into());
+    }
+    if rd16(data, 4) != Some(0xFEFF) || rd16(data, 6) != Some(1) {
+        return Err("unsupported BTX0 byte order or version".into());
+    }
+    let file_size = rd32(data, 8).ok_or("BTX0 header is truncated")? as usize;
+    if file_size > data.len() || file_size < 20
+        || rd16(data, 0x0C) != Some(0x10) || rd16(data, 0x0E) != Some(1)
+    {
+        return Err("BTX0 must contain one complete TEX0 block".into());
+    }
+    let offset = rd32(data, 0x10).ok_or("BTX0 block table is truncated")? as usize;
+    let block = data.get(offset..file_size).ok_or("BTX0 TEX0 offset is invalid")?;
+    if block.get(..4) != Some(b"TEX0") {
+        return Err("BTX0 does not point to a TEX0 block".into());
+    }
+    let size = rd32(block, 4).ok_or("TEX0 size is missing")? as usize;
+    if size < 0x3C || size > block.len() {
+        return Err("TEX0 block is truncated".into());
+    }
+    Ok(&block[..size])
+}
+
+fn align_eight(data: &mut Vec<u8>) {
+    while data.len() & 7 != 0 {
+        data.push(0);
+    }
+}
+
+fn texture_bytes<'a>(tex: &'a Tex0<'a>, info: &TextureInfo) -> Option<&'a [u8]> {
+    let size = info.format.bytes(info.width, info.height);
+    if size == 0 {
+        return None;
+    }
+    tex.texel.get(info.offset..info.offset.checked_add(size)?)
+}
+
+fn palette_extent<'a>(tex: &'a Tex0<'a>, palette: &'a PaletteInfo) -> Option<&'a [u8]> {
+    let end = tex.palettes.iter()
+        .filter(|other| other.offset > palette.offset)
+        .map(|other| other.offset)
+        .min()
+        .unwrap_or(tex.pal.len());
+    tex.pal.get(palette.offset..end)
+}
+
+fn palette_for_texture<'a>(
+    tex: &'a Tex0<'a>,
+    info: &TextureInfo,
+    texel: &[u8],
+) -> Option<(&'a PaletteInfo, &'a [u8])> {
+    let wanted = format!("{}_pl", info.name);
+    let need = info.format.colors().checked_mul(2)?;
+    if let Some(palette) = tex.palettes.iter().find(|p| p.name == wanted) {
+        let bytes = palette_extent(tex, palette)?;
+        return (bytes.len() >= need).then_some((palette, &bytes[..need]));
+    }
+    let used = max_index(info, texel);
+    tex.palettes.iter()
+        .filter_map(|palette| {
+            let bytes = palette_extent(tex, palette)?;
+            (bytes.len() >= need && bytes.len() / 2 > used).then_some((palette, bytes))
+        })
+        .min_by_key(|(_, bytes)| (bytes.len() / 2).abs_diff(info.format.colors()))
+        .map(|(palette, bytes)| (palette, &bytes[..need]))
+}
+
+fn texture_images_equal(a: &Rgba, b: &Rgba, width: usize, height: usize) -> bool {
+    (0..height).all(|y| (0..width).all(|x| a.get(x, y) == b.get(x, y)))
+}
+
+struct TextureRecord {
+    name: String,
+    bytes: [u8; 8],
+}
+
+struct PaletteRecord {
+    name: String,
+    bytes: [u8; 4],
+}
+
+struct PatriciaNode {
+    name: [u8; 16],
+    ref_bit: i16,
+    left: usize,
+    right: usize,
+    entry: usize,
+}
+
+fn name_bit(name: &[u8; 16], bit: usize) -> bool {
+    (name[bit / 8] >> (bit & 7)) & 1 != 0
+}
+
+fn patricia_find_parent(
+    nodes: &[PatriciaNode],
+    name: &[u8; 16],
+    min_bit: i16,
+) -> (usize, usize) {
+    let mut parent = 0usize;
+    let mut child = nodes[0].left;
+    while nodes[parent].ref_bit > nodes[child].ref_bit
+        && nodes[child].ref_bit > min_bit
+    {
+        parent = child;
+        child = if name_bit(name, nodes[parent].ref_bit as usize) {
+            nodes[parent].right
+        } else {
+            nodes[parent].left
+        };
+    }
+    (child, parent)
+}
+
+fn patricia_nodes(names: &[String]) -> Result<Vec<u8>, String> {
+    if names.len() > 255 {
+        return Err("a G3D resource dictionary cannot exceed 255 entries".into());
+    }
+    let mut nodes = vec![PatriciaNode {
+        name: [0; 16], ref_bit: 127, left: 0, right: 0, entry: 255,
+    }];
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(names[i].len()));
+    for entry in order {
+        let raw = names[entry].as_bytes();
+        if raw.is_empty() || raw.len() > 16 || !raw.is_ascii() {
+            return Err(format!("resource name {:?} is not valid G3D ASCII", names[entry]));
+        }
+        if names[..entry].iter().any(|name| name == &names[entry]) {
+            return Err(format!("duplicate G3D resource name {:?}", names[entry]));
+        }
+        let mut name = [0u8; 16];
+        name[..raw.len()].copy_from_slice(raw);
+        let (leaf, _) = patricia_find_parent(&nodes, &name, -1);
+        let mut bit = 127i16;
+        while bit >= 0 && name_bit(&nodes[leaf].name, bit as usize) == name_bit(&name, bit as usize) {
+            bit -= 1;
+        }
+        if bit < 0 {
+            return Err(format!("duplicate G3D resource name {:?}", names[entry]));
+        }
+        let (leaf, parent) = patricia_find_parent(&nodes, &name, bit);
+        let index = nodes.len();
+        let set = name_bit(&name, bit as usize);
+        nodes.push(PatriciaNode {
+            name, ref_bit: bit,
+            left: if set { leaf } else { index },
+            right: if set { index } else { leaf },
+            entry,
+        });
+        if name_bit(&name, nodes[parent].ref_bit as usize) {
+            nodes[parent].right = index;
+        } else {
+            nodes[parent].left = index;
+        }
+    }
+    let mut out = Vec::with_capacity(nodes.len() * 4);
+    for node in nodes {
+        out.extend_from_slice(&[
+            node.ref_bit as u8,
+            u8::try_from(node.left).map_err(|_| "G3D Patricia child index exceeds 255")?,
+            u8::try_from(node.right).map_err(|_| "G3D Patricia child index exceeds 255")?,
+            u8::try_from(node.entry).map_err(|_| "G3D Patricia entry index exceeds 255")?,
+        ]);
+    }
+    Ok(out)
+}
+
+fn build_dict(records: &[Vec<u8>], names: &[String], entry_size: usize) -> Result<Vec<u8>, String> {
+    if records.len() != names.len() || records.len() > 255
+        || records.iter().any(|record| record.len() != entry_size)
+    {
+        return Err("G3D resource dictionary has inconsistent records".into());
+    }
+    let nodes = patricia_nodes(names)?;
+    let names_offset = 4usize.checked_add(records.len().checked_mul(entry_size)
+        .ok_or("G3D dictionary size overflow")?)
+        .ok_or("G3D dictionary size overflow")?;
+    let size = 8usize.checked_add(nodes.len())
+        .and_then(|v| v.checked_add(names_offset))
+        .and_then(|v| v.checked_add(records.len() * 16))
+        .ok_or("G3D dictionary size overflow")?;
+    if size > u16::MAX as usize || names_offset > u16::MAX as usize {
+        return Err("G3D resource dictionary exceeds its 16-bit size fields".into());
+    }
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&[0, records.len() as u8]);
+    out.extend_from_slice(&(size as u16).to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&(8u16 + (records.len() as u16 + 1) * 4).to_le_bytes());
+    out.extend_from_slice(&nodes);
+    out.extend_from_slice(&(entry_size as u16).to_le_bytes());
+    out.extend_from_slice(&(names_offset as u16).to_le_bytes());
+    for record in records {
+        out.extend_from_slice(record);
+    }
+    for name in names {
+        let mut raw = [0u8; 16];
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        out.extend_from_slice(&raw);
+    }
+    Ok(out)
+}
+
+/// Copy missing named resources into the destination BW texture bank.
+/// Existing resources are never overwritten; collisions are reported.
+pub fn merge_btx0(
+    destination: &[u8],
+    source: &[u8],
+    required: &[String],
+) -> Result<Option<Vec<u8>>, String> {
+    let mut required_names = required.to_vec();
+    required_names.sort();
+    required_names.dedup();
+    if required_names.is_empty() {
+        return Ok(None);
+    }
+    let destination_block = btx0_tex0(destination)?;
+    let source_block = btx0_tex0(source)?;
+    let destination_tex = Tex0::parse(destination_block)
+        .ok_or("destination TEX0 dictionaries or offsets are invalid")?;
+    let source_tex = Tex0::parse(source_block)
+        .ok_or("source TEX0 dictionaries or offsets are invalid")?;
+
+    let mut texture_records: Vec<TextureRecord> = destination_tex.textures.iter()
+        .map(|info| TextureRecord { name: info.name.clone(), bytes: info.record }).collect();
+    let mut palette_records: Vec<PaletteRecord> = destination_tex.palettes.iter()
+        .map(|info| PaletteRecord { name: info.name.clone(), bytes: info.record }).collect();
+    let mut texel_data = destination_tex.texel.to_vec();
+    let mut palette_data = destination_tex.pal.to_vec();
+    let mut changed = false;
+
+    for name in required_names {
+        let source_index = source_tex.textures.iter().position(|info| info.name == name)
+            .ok_or_else(|| format!("source texture bank does not contain required texture {name}"))?;
+        let source_info = &source_tex.textures[source_index];
+        if source_info.format == Format::Compressed {
+            return Err(format!("{name}: 4x4-compressed textures cannot yet be imported safely"));
+        }
+        if source_info.format == Format::None {
+            return Err(format!("{name}: unsupported texture format"));
+        }
+        let source_pixels = texture_bytes(&source_tex, source_info)
+            .ok_or_else(|| format!("{name}: source texel data is truncated"))?;
+
+        if let Some(destination_index) = destination_tex.textures.iter().position(|info| info.name == name) {
+            let existing_info = &destination_tex.textures[destination_index];
+            let existing_pixels = texture_bytes(&destination_tex, existing_info)
+                .ok_or_else(|| format!("{name}: destination texel data is truncated"))?;
+            let same_record = source_info.width == existing_info.width
+                && source_info.height == existing_info.height
+                && source_info.format == existing_info.format
+                && source_info.color0 == existing_info.color0
+                && source_info.record[2..] == existing_info.record[2..]
+                && source_pixels == existing_pixels;
+            let source_image = source_tex.decode(source_index)
+                .ok_or_else(|| format!("{name}: source texture cannot be decoded"))?;
+            let target_image = destination_tex.decode(destination_index)
+                .ok_or_else(|| format!("{name}: destination texture cannot be decoded"))?;
+            if !same_record || !texture_images_equal(
+                &source_image, &target_image, source_info.width, source_info.height
+            ) {
+                return Err(format!("texture name conflict for {name}: destination data differs"));
+            }
+            continue;
+        }
+
+        if source_info.format != Format::Direct {
+            let (source_palette, palette_bytes) = palette_for_texture(
+                &source_tex, source_info, source_pixels
+            ).ok_or_else(|| format!("{name}: source palette is missing or too short"))?;
+            let alias_name = format!("{}_pl", name);
+            if let Some(existing) = destination_tex.palettes.iter().find(|p| p.name == alias_name) {
+                let current = palette_extent(&destination_tex, existing)
+                    .ok_or_else(|| format!("palette {alias_name} is truncated"))?;
+                if current.len() < palette_bytes.len() || &current[..palette_bytes.len()] != palette_bytes {
+                    return Err(format!("palette name conflict for {alias_name}: destination colours differ"));
+                }
+            } else {
+                align_eight(&mut palette_data);
+                let offset = u16::try_from(palette_data.len() / 8)
+                    .map_err(|_| "destination palette data exceeds the G3D offset range")?;
+                let mut record = source_palette.record;
+                record[..2].copy_from_slice(&offset.to_le_bytes());
+                palette_data.extend_from_slice(palette_bytes);
+                align_eight(&mut palette_data);
+                palette_records.push(PaletteRecord { name: alias_name, bytes: record });
+                changed = true;
+            }
+        }
+
+        align_eight(&mut texel_data);
+        let offset = u16::try_from(texel_data.len() / 8)
+            .map_err(|_| "destination texture data exceeds the G3D offset range")?;
+        let mut record = source_info.record;
+        record[..2].copy_from_slice(&offset.to_le_bytes());
+        texel_data.extend_from_slice(source_pixels);
+        align_eight(&mut texel_data);
+        texture_records.push(TextureRecord { name, bytes: record });
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(None);
+    }
+    let texture_names: Vec<String> = texture_records.iter().map(|r| r.name.clone()).collect();
+    let texture_data: Vec<Vec<u8>> = texture_records.iter().map(|r| r.bytes.to_vec()).collect();
+    let palette_names: Vec<String> = palette_records.iter().map(|r| r.name.clone()).collect();
+    let palette_data_records: Vec<Vec<u8>> = palette_records.iter().map(|r| r.bytes.to_vec()).collect();
+    let texture_dict = build_dict(&texture_data, &texture_names, 8)?;
+    let palette_dict = build_dict(&palette_data_records, &palette_names, 4)?;
+    let texel_offset = 0x3Cusize.checked_add(texture_dict.len())
+        .and_then(|v| v.checked_add(palette_dict.len())).ok_or("TEX0 offset overflow")?;
+    let palette_offset = texel_offset.checked_add(texel_data.len()).ok_or("TEX0 size overflow")?;
+    let block_size = palette_offset.checked_add(palette_data.len()).ok_or("TEX0 size overflow")?;
+    if block_size > u32::MAX as usize {
+        return Err("merged TEX0 exceeds its 32-bit size field".into());
+    }
+    let mut block = Vec::with_capacity(block_size);
+    block.extend_from_slice(b"TEX0");
+    block.extend_from_slice(&(block_size as u32).to_le_bytes());
+    block.extend_from_slice(&destination_block[8..0x3C]);
+    block[0x14..0x18].copy_from_slice(&(texel_offset as u32).to_le_bytes());
+    block[0x24..0x28].copy_from_slice(&(palette_offset as u32).to_le_bytes());
+    block.extend_from_slice(&texture_dict);
+    block.extend_from_slice(&palette_dict);
+    block.extend_from_slice(&texel_data);
+    block.extend_from_slice(&palette_data);
+
+    let file_size = 20usize.checked_add(block.len()).ok_or("BTX0 size overflow")?;
+    if file_size > u32::MAX as usize {
+        return Err("merged BTX0 exceeds its 32-bit size field".into());
+    }
+    let mut output = Vec::with_capacity(file_size);
+    output.extend_from_slice(b"BTX0");
+    output.extend_from_slice(&0xFEFFu16.to_le_bytes());
+    output.extend_from_slice(&1u16.to_le_bytes());
+    output.extend_from_slice(&(file_size as u32).to_le_bytes());
+    output.extend_from_slice(&0x10u16.to_le_bytes());
+    output.extend_from_slice(&1u16.to_le_bytes());
+    output.extend_from_slice(&20u32.to_le_bytes());
+    output.extend_from_slice(&block);
+    Ok(Some(output))
 }
 
 /// The highest colour index a paletted texture uses.
@@ -420,6 +778,95 @@ mod tests {
         file.extend_from_slice(&20u32.to_le_bytes());
         file.extend(block);
         file
+    }
+
+
+    fn sample_named(name: &str, colors: [u16; 4]) -> Vec<u8> {
+        let mut file = sample();
+        let block = 20usize;
+        let texture_dict_size = rd16(&file, block + 0x3E).unwrap() as usize;
+        let texture_name_at = block + 0x3C + texture_dict_size - 16;
+        let palette_dict_at = block + 0x3C + texture_dict_size;
+        let palette_dict_size = rd16(&file, palette_dict_at + 2).unwrap() as usize;
+        let palette_name_at = block + palette_dict_at + palette_dict_size - 16;
+        let palette_name = format!("{name}_pl");
+        file[texture_name_at..texture_name_at + 16].fill(0);
+        file[texture_name_at..texture_name_at + name.len()].copy_from_slice(name.as_bytes());
+        file[palette_name_at..palette_name_at + 16].fill(0);
+        file[palette_name_at..palette_name_at + palette_name.len()].copy_from_slice(palette_name.as_bytes());
+        let palette_offset = rd32(&file, block + 0x24).unwrap() as usize;
+        for (i, color) in colors.iter().enumerate() {
+            let at = block + palette_offset + i * 2;
+            file[at..at + 2].copy_from_slice(&color.to_le_bytes());
+        }
+        file
+    }
+
+    fn patricia_entry(names: &[String], raw: &[u8], query: &str) -> Option<usize> {
+        if raw.len() != (names.len() + 1) * 4 || query.len() > 16 {
+            return None;
+        }
+        let mut name = [0u8; 16];
+        name[..query.len()].copy_from_slice(query.as_bytes());
+        let mut parent = 0usize;
+        let mut child = raw[1] as usize;
+        loop {
+            if parent >= names.len() + 1 || child >= names.len() + 1 {
+                return None;
+            }
+            let parent_bit = raw[parent * 4] as i16;
+            let child_bit = raw[child * 4] as i16;
+            if parent_bit <= child_bit {
+                break;
+            }
+            parent = child;
+            child = raw[parent * 4 + if name_bit(&name, parent_bit as usize) { 2 } else { 1 }] as usize;
+        }
+        let entry = raw[child * 4 + 3] as usize;
+        (entry < names.len() && names[entry] == query).then_some(entry)
+    }
+
+    #[test]
+    fn merges_missing_texture_and_palette_without_changing_existing_pixels() {
+        let original = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
+        let source = sample_named("u", [0, 0x7C00, 0x03E0, 0x001F]);
+        let before = Tex0::parse(find_tex0(&original)[0]).unwrap();
+        let before_image = before.decode(0).unwrap();
+
+        let merged = merge_btx0(&original, &source, &["u".to_string()]).unwrap().unwrap();
+        let after = Tex0::parse(find_tex0(&merged)[0]).unwrap();
+        assert_eq!(after.textures.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["t", "u"]);
+        assert_eq!(after.palettes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["t_pl", "u_pl"]);
+        assert_eq!(after.decode(0).unwrap().get(1, 0), before_image.get(1, 0));
+        let expected = Tex0::parse(find_tex0(&source)[0]).unwrap().decode(0).unwrap();
+        let actual = after.decode(1).unwrap();
+        assert_eq!(actual.get(1, 0), expected.get(1, 0));
+        assert_eq!(actual.get(2, 0), expected.get(2, 0));
+        assert!(merge_btx0(&merged, &source, &["u".to_string()]).unwrap().is_none());
+    }
+
+    #[test]
+    fn refuses_a_same_name_texture_with_different_pixels() {
+        let destination = sample_named("u", [0, 0x001F, 0x03E0, 0x7C00]);
+        let source = sample_named("u", [0, 0x7C00, 0x03E0, 0x001F]);
+        assert!(merge_btx0(&destination, &source, &["u".to_string()]).is_err());
+    }
+
+    #[test]
+    fn patricia_dictionary_links_resolve_all_names() {
+        let names = vec![
+            "pl_00_00".to_string(),
+            "north_wind".to_string(),
+            "house".to_string(),
+            "tree_01".to_string(),
+            "waterfall".to_string(),
+            "short".to_string(),
+        ];
+        let raw = patricia_nodes(&names).unwrap();
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(patricia_entry(&names, &raw, name), Some(index), "lookup {name}");
+        }
+        assert_eq!(patricia_entry(&names, &raw, "missing"), None);
     }
 
     #[test]
