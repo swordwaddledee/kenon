@@ -2630,9 +2630,49 @@ async fn props(
 }
 
 #[tauri::command]
+async fn map_themes(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<Vec<kenon_core::map_assets::MapTheme>, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::themes(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_map_theme(
+    state: State<'_, AppState>,
+    zone: usize,
+    area: u16,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::set_theme(&bridge, zone, area).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn prop_models(state: State<'_, AppState>, zone: usize) -> Result<Vec<u16>, String> {
     let bridge = state.need_bridge()?;
     kenon_core::props::prop_models(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn prop_library(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<Vec<kenon_core::props::PropAsset>, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::props::prop_library(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_prop_model(
+    state: State<'_, AppState>,
+    zone: usize,
+    source_area: u16,
+    source_model: u16,
+) -> Result<u16, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::props::import_prop_model(&bridge, zone, source_area, source_model)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3690,6 +3730,8 @@ pub fn run() {
             trainer_locations,
             map_spots,
             map_place,
+            map_themes,
+            set_map_theme,
             zone_map,
             save_event,
             add_event,
@@ -3703,6 +3745,8 @@ pub fn run() {
             add_trainer_line,
             props,
             prop_models,
+            prop_library,
+            import_prop_model,
             set_prop,
             add_prop,
             remove_prop,
