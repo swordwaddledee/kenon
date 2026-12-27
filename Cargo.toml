@@ -20,3 +20,8 @@ opt-level = 3
 
 [profile.dev.package.kenon-core]
 opt-level = 3
+
+# Local fix for tauri-winres 0.3.7: Windows RC.exe rejects apostrophe-escaped
+# paths in .rc resources. Keep apostrophes literal in double-quoted RC strings.
+[patch.crates-io]
+tauri-winres = { path = "vendor/tauri-winres" }
