@@ -1647,20 +1647,18 @@
       } else if (step.t === "prop") {
         const pr = placed.find((q) => q.chunk === step.chunk && q.index === step.index);
         if (!pr) throw new Error("Cannot undo this object edit because the placed object is no longer present.");
-        {
-          const [chunk, index] = await invoke<[number, number]>("set_prop", {
-            zone: current,
-            prop: pr,
-            x: step.x,
-            z: step.z,
-            y: step.y,
-            rot: step.rot,
-          });
-          undo = undo.slice(0, -1);
-          renderStamp++;
-          await loadProps();
-          if (pickedProp) pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
-        }
+        const [chunk, index] = await invoke<[number, number]>("set_prop", {
+          zone: current,
+          prop: pr,
+          x: step.x,
+          z: step.z,
+          y: step.y,
+          rot: step.rot,
+        });
+        undo = undo.slice(0, -1);
+        renderStamp++;
+        await loadProps();
+        if (pickedProp) pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
       } else if (step.t === "move") {
         const ev = map.events.find((e) => e.kind === step.kind && e.index === step.index);
         if (ev) {
