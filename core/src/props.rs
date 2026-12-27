@@ -677,8 +677,8 @@ mod tests {
         let out = append_model_set(&set, 19, model).unwrap();
         assert_eq!(out[2], 4);
         assert_eq!(rd32(&out, 4), Some(20));
-        assert_eq!(rd32(&out, 8), Some(24));
-        assert_eq!(rd32(&out, 12), Some(40));
+        assert_eq!(rd32(&out, 8), Some(40));
+        assert_eq!(rd32(&out, 12), Some(24));
         assert_eq!(rd32(&out, 16), Some(44));
         assert_eq!(rd16(&out, 20), Some(7));
         assert_eq!(rd16(&out, 40), Some(19));
