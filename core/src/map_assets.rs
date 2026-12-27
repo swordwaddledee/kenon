@@ -176,6 +176,30 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
         .into_iter()
         .filter(|theme| theme.compatible)
         .collect();
+    // Decode each complete seasonal texture bank once, not once per ground
+    // chunk. The per-chunk scan then becomes a set-subset check.
+    let mut candidate_textures: Vec<(u16, HashSet<String>)> = Vec::new();
+    for theme in &candidate_themes {
+        let mut available = HashSet::new();
+        let mut complete = true;
+        for set in seasonal_texture_sets_for_area(bridge, theme.area)? {
+            match texture_names(bridge, set) {
+                Ok(names) => available.extend(names),
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            candidate_textures.push((theme.area, available));
+        }
+    }
+    let preferred_area = canonical_area(current_area);
+    let current_available = candidate_textures.iter()
+        .find(|(area, _)| *area == preferred_area)
+        .map(|(_, names)| names.clone())
+        .unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for source in zones.iter() {
@@ -189,23 +213,27 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
             if width != 32 || height != 32 {
                 continue;
             }
-            let preferred_area = canonical_area(current_area);
-            let mut matching_area = None;
-            for theme in &candidate_themes {
-                if ground_chunk_missing_for_area(bridge, theme.area, chunk_id)
-                    .is_ok_and(|missing| missing.is_empty())
-                {
-                    matching_area = Some(theme.area);
-                    if theme.area == preferred_area {
-                        break;
-                    }
-                }
-            }
+            let required = match ground_chunk_materials(bridge, chunk_id) {
+                Ok(names) => names,
+                Err(_) => continue,
+            };
+            let current_match = candidate_textures.iter()
+                .find(|(area, available)| *area == preferred_area && required.is_subset(available))
+                .map(|(area, _)| *area);
+            let matching_area = current_match.or_else(|| {
+                candidate_textures.iter()
+                    .find(|(_, available)| required.is_subset(available))
+                    .map(|(area, _)| *area)
+            });
+            let mut missing_textures: Vec<String> = required
+                .difference(&current_available)
+                .cloned()
+                .collect();
+            missing_textures.sort();
             let missing_textures = if matching_area.is_some() {
                 Vec::new()
             } else {
-                ground_chunk_missing_for_area(bridge, current_area, chunk_id)
-                    .unwrap_or_default()
+                missing_textures
             };
             out.push(GroundAsset {
                 source_zone: source.id,
