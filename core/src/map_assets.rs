@@ -117,6 +117,8 @@ fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error>
     let required = ground_materials(bridge, zone)?;
     let existing_props = props::props(bridge, zone)?;
     let mut candidates = BTreeSet::new();
+    candidates.insert(0u16);
+    candidates.insert(1u16);
     for area in (2..AREA_SEASON_END).step_by(4) {
         candidates.insert(area);
     }
