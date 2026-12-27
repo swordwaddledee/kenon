@@ -2649,6 +2649,48 @@ async fn set_map_theme(
 }
 
 #[tauri::command]
+async fn ground_library(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<Vec<kenon_core::map_assets::GroundAsset>, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::ground_library(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stamp_ground_chunk(
+    state: State<'_, AppState>,
+    zone: usize,
+    target_x: usize,
+    target_z: usize,
+    source_zone: usize,
+    source_x: usize,
+    source_z: usize,
+) -> Result<u16, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::stamp_ground_chunk(
+        &bridge,
+        zone,
+        target_x,
+        target_z,
+        source_zone,
+        source_x,
+        source_z,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_zone_matrix(
+    state: State<'_, AppState>,
+    zone: usize,
+    matrix: u16,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::set_zone_matrix(&bridge, zone, matrix).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn prop_models(state: State<'_, AppState>, zone: usize) -> Result<Vec<u16>, String> {
     let bridge = state.need_bridge()?;
     kenon_core::props::prop_models(&bridge, zone).map_err(|e| e.to_string())
@@ -3732,6 +3774,9 @@ pub fn run() {
             map_place,
             map_themes,
             set_map_theme,
+            ground_library,
+            stamp_ground_chunk,
+            set_zone_matrix,
             zone_map,
             save_event,
             add_event,
