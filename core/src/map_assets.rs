@@ -57,21 +57,121 @@ fn texture_names(bridge: &Bridge, set: usize) -> Result<HashSet<String>, Error> 
 }
 
 /// Texture names referenced by the current zone's ground chunk models.
+fn ground_chunk_materials(bridge: &Bridge, chunk_id: usize) -> Result<HashSet<String>, Error> {
+    let bytes = bridge.member(Member { arc: CHUNKS, index: chunk_id })?;
+    let model_at = rd32(&bytes, 4)
+        .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has no model offset")))?
+        as usize;
+    let model_bytes = bytes
+        .get(model_at..)
+        .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid model offset")))?;
+    let model = nsbmd::parse(model_bytes)
+        .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
+    Ok(model.materials.into_iter().filter_map(|m| m.texture).collect())
+}
+
+/// Texture names required by every chunk in the selected map.
 fn ground_materials(bridge: &Bridge, zone: usize) -> Result<HashSet<String>, Error> {
     let mut names = HashSet::new();
     for (_, _, chunk_id) in zonemap::zone_chunks(bridge, zone)? {
-        let bytes = bridge.member(Member { arc: CHUNKS, index: chunk_id })?;
-        let model_at = rd32(&bytes, 4)
-            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has no model offset")))?
-            as usize;
-        let model_bytes = bytes
-            .get(model_at..)
-            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid model offset")))?;
-        let model = nsbmd::parse(model_bytes)
-            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
-        names.extend(model.materials.into_iter().filter_map(|m| m.texture));
+        names.extend(ground_chunk_materials(bridge, chunk_id)?);
     }
     Ok(names)
+}
+
+fn seasonal_texture_sets(bridge: &Bridge, zone: usize) -> Result<Vec<usize>, Error> {
+    let zones = world::zones(bridge)?;
+    let area = zones.get(zone)
+        .ok_or_else(|| Error::Missing(format!("zone {zone}")))?
+        .area;
+    let area_file = bridge.source().read("a/0/1/3")
+        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let areas: Vec<u16> = if (2..AREA_SEASON_END).contains(&area) {
+        (0..4).map(|season| area + season).collect()
+    } else {
+        vec![area]
+    };
+    let mut sets = Vec::new();
+    for id in areas {
+        let at = id as usize * AREA_RECORD;
+        let rec = area_file.get(at..at + AREA_RECORD)
+            .ok_or_else(|| Error::Missing(format!("area record {id}")))?;
+        sets.push(rd16(rec, 2).unwrap_or(0) as usize);
+    }
+    Ok(sets)
+}
+
+/// A 32 by 32 ground mesh and tile-attribute chunk found in another map.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroundAsset {
+    pub source_zone: usize,
+    pub source_x: usize,
+    pub source_z: usize,
+    pub source_name: String,
+    pub compatible: bool,
+    pub missing_textures: Vec<String>,
+}
+
+/// True when this chunk's named materials can be resolved in all seasons
+/// of the target environment.
+pub fn ground_chunk_compatibility(
+    bridge: &Bridge,
+    target_zone: usize,
+    source_chunk: usize,
+) -> Result<Vec<String>, Error> {
+    let required = ground_chunk_materials(bridge, source_chunk)?;
+    let mut missing = BTreeSet::new();
+    for texture_set in seasonal_texture_sets(bridge, target_zone)? {
+        let available = texture_names(bridge, texture_set)?;
+        for name in &required {
+            if !available.contains(name) {
+                missing.insert(name.clone());
+            }
+        }
+    }
+    Ok(missing.into_iter().collect())
+}
+
+/// Every reusable full-size ground chunk in the ROM. Incompatible entries
+/// are retained with their missing material names so the user can see what
+/// must be solved by changing the environment.
+pub fn ground_library(bridge: &Bridge, target_zone: usize) -> Result<Vec<GroundAsset>, Error> {
+    let key = format!("map-asset-ground-library/{target_zone}");
+    bridge.cached(&key, || ground_library_uncached(bridge, target_zone))
+        .map(|assets| assets.as_ref().clone())
+}
+
+fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<GroundAsset>, Error> {
+    let zones = world::zones(bridge)?;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for source in zones.iter() {
+        for (x, z, chunk_id) in zonemap::zone_chunks(bridge, source.id)? {
+            if !seen.insert((source.id, x, z)) {
+                continue;
+            }
+            let bytes = bridge.member(Member { arc: CHUNKS, index: chunk_id })?;
+            let Some((_, width, height)) = zonemap::chunk_grid(&bytes) else { continue };
+            if width != 32 || height != 32 {
+                continue;
+            }
+            let missing_textures = ground_chunk_compatibility(bridge, target_zone, chunk_id)?;
+            out.push(GroundAsset {
+                source_zone: source.id,
+                source_x: x,
+                source_z: z,
+                source_name: source.name.clone(),
+                compatible: missing_textures.is_empty(),
+                missing_textures,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.source_name.cmp(&b.source_name)
+        .then_with(|| a.source_zone.cmp(&b.source_zone))
+        .then_with(|| a.source_z.cmp(&b.source_z))
+        .then_with(|| a.source_x.cmp(&b.source_x)));
+    Ok(out)
 }
 
 fn area_names(zones: &[world::Zone]) -> HashMap<u16, Vec<String>> {
