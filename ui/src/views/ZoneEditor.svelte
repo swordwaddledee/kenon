@@ -1604,7 +1604,6 @@
           stale = true;
         }
         undo = undo.slice(0, -1);
-        }
       } else if (step.t === "delEvent") {
         await invoke("insert_event", { zone: current, kind: step.kind, index: step.index, record: step.record });
         undo = undo.slice(0, -1);
