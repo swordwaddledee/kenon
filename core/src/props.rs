@@ -305,16 +305,22 @@ fn building_set(bridge: &Bridge, zone: usize) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+/// Model IDs are part of the building-set definition table, not the model
+/// payload. Keep IDs from entries whose BMD0 payload this editor cannot parse:
+/// reusing one would silently redirect any existing placement with that ID.
+fn model_ids(bytes: &[u8]) -> Vec<u16> {
+    let count = bytes.get(2).copied().unwrap_or(0) as usize / 2;
+    (0..count)
+        .filter_map(|i| {
+            let definition = rd32(bytes, 4 + i * 4)? as usize;
+            rd16(bytes, definition)
+        })
+        .collect()
+}
+
 /// The models a zone's area offers, by id (the ids props use).
 pub fn prop_models(bridge: &Bridge, zone: usize) -> Result<Vec<u16>, Error> {
-    let bytes = building_set(bridge, zone)?;
-    let n = bytes.get(2).copied().unwrap_or(0) as usize / 2;
-    Ok((0..n)
-        .filter_map(|i| {
-            let def = rd32(&bytes, 4 + i * 4)? as usize;
-            rd16(&bytes, def)
-        })
-        .collect())
+    Ok(model_ids(&building_set(bridge, zone)?))
 }
 
 /// The area's models with the name stored in each model file (pc01,
@@ -826,7 +832,7 @@ pub fn import_prop_model(
         .find(|m| m.bytes == source.bytes)
         .map(|m| m.id);
     let updated_model_set = if existing_id.is_none() {
-        let used: HashSet<u16> = existing.iter().map(|m| m.id).collect();
+        let used: HashSet<u16> = model_ids(&target_set).into_iter().collect();
         let new_id = (1u32..=u16::MAX as u32)
             .map(|id| id as u16)
             .find(|id| !used.contains(id))
@@ -957,6 +963,20 @@ mod tests {
         assert_eq!(building_member_for_area(266, 56), 0);
         // Seasonal built-in areas continue to share their four-season set.
         assert_eq!(building_member_for_area(206, 52), 51);
+    }
+
+    #[test]
+    fn unparseable_model_payloads_still_reserve_their_definition_ids() {
+        // The model definition is valid, but the referenced BMD0 payload is
+        // outside this editor's supported subset. Its ID still belongs to ROM.
+        let mut set = vec![0u8; 24];
+        set[2] = 2;
+        set[4..8].copy_from_slice(&12u32.to_le_bytes());
+        set[8..12].copy_from_slice(&16u32.to_le_bytes());
+        set[12..14].copy_from_slice(&37u16.to_le_bytes());
+        set[16..20].copy_from_slice(b"NOT0");
+        assert_eq!(model_ids(&set), vec![37]);
+        assert!(model_records(&set).is_empty());
     }
 
     #[test]
