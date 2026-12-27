@@ -274,6 +274,27 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
         .width
         .checked_mul(old_matrix.height)
         .ok_or_else(|| Error::Format("map matrix cell count overflows".into()))?;
+    let chunk_table_len = 8usize
+        .checked_add(
+            cell_count
+                .checked_mul(4)
+                .ok_or_else(|| Error::Format("map matrix chunk table size overflows".into()))?,
+        )
+        .ok_or_else(|| Error::Format("map matrix chunk table size overflows".into()))?;
+    let complete_matrix_len = if old_matrix.mode == 1 {
+        chunk_table_len
+            .checked_add(
+                cell_count.checked_mul(4).ok_or_else(|| {
+                    Error::Format("map matrix zone table size overflows".into())
+                })?,
+            )
+            .ok_or_else(|| Error::Format("map matrix size overflows".into()))?
+    } else {
+        chunk_table_len
+    };
+    if old_matrix_bytes.len() < complete_matrix_len {
+        return Err(Error::Format("map matrix tables are truncated".into()));
+    }
     let mut owned = Vec::new();
     for cell in 0..cell_count {
         let chunk = *old_matrix
@@ -332,21 +353,6 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
     matrix_bytes[4..6].copy_from_slice(&(old_matrix.width as u16).to_le_bytes());
     matrix_bytes[6..8].copy_from_slice(&(old_matrix.height as u16).to_le_bytes());
 
-    // Copy source members byte-for-byte so mixed raw/LZ archive entries keep
-    // their own storage form. Every matrix cell gets a distinct new member.
-    for (offset, (cell, source)) in owned.iter().enumerate() {
-        let stored = bridge.member_stored(Member {
-            arc: CHUNKS,
-            index: *source,
-        })?;
-        let target = next_chunk + offset;
-        project
-            .write_member(CHUNKS, target, &stored)
-            .map_err(|error| Error::Missing(error.to_string()))?;
-        let at = 8 + cell * 4;
-        matrix_bytes[at..at + 4].copy_from_slice(&(target as u32).to_le_bytes());
-    }
-
     let headers_member = Member {
         arc: ZONE_HEADERS,
         index: 0,
@@ -359,6 +365,21 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
     let header_slot = headers
         .get_mut(header_at..header_at + 2)
         .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+
+    // Copy source members byte-for-byte so mixed raw/LZ archive entries keep
+    // their own storage form. Every matrix cell gets a distinct new member.
+    for (offset, (cell, source)) in owned.iter().enumerate() {
+        let stored = bridge.member_stored(Member {
+            arc: CHUNKS,
+            index: *source,
+        })?;
+        let target = next_chunk + offset;
+        project
+            .write_member(CHUNKS, target, &stored)
+            .map_err(|error| Error::Missing(error.to_string()))?;
+        let at = 8 + *cell * 4;
+        matrix_bytes[at..at + 4].copy_from_slice(&(target as u32).to_le_bytes());
+    }
 
     // New chunks and their matrix are complete before the zone header changes.
     crate::catalog::write_member(
