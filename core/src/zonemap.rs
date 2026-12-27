@@ -984,10 +984,14 @@ pub fn ensure_private_events(bridge: &Bridge, zone_id: usize) -> Result<bool, Er
         return Ok(false);
     }
 
-    let source = bridge.member(Member {
+    let source_member = Member {
         arc: EVENT_FILES,
         index: zone.event_data as usize,
-    })?;
+    };
+    // Preserve the exact on-disk representation. Event-file archive members
+    // are not guaranteed to share one compression form, while the generic
+    // writer's appended-member fallback follows the archive's last member.
+    let source_stored = bridge.member_stored(source_member)?;
     let new_index = next_archive_member(bridge, EVENT_FILES)?;
     let new_event_data = u16::try_from(new_index).map_err(|_| {
         Error::BadPath("no free event-data archive IDs remain (valid IDs are 0..65535)".into())
@@ -1006,17 +1010,15 @@ pub fn ensure_private_events(bridge: &Bridge, zone_id: usize) -> Result<bool, Er
         .get_mut(header_at..header_at + 2)
         .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
 
-    // Write the new data member first. If this fails the existing header
-    // remains untouched; if the header write fails, only an unused member
-    // remains in the mod.
-    crate::catalog::write_member(
-        bridge,
-        Member {
-            arc: EVENT_FILES,
-            index: new_index,
-        },
-        &source,
-    )?;
+    // Store the exact packed bytes at the new index before redirecting the
+    // zone header. This preserves LZ10, LZ11, and raw members individually.
+    let project = bridge
+        .project()
+        .ok_or_else(|| Error::BadPath("no project is open: changes need a mod to go in".into()))?;
+    project
+        .write_member(EVENT_FILES, new_index, &source_stored)
+        .map_err(|error| Error::Missing(error.to_string()))?;
+    bridge.invalidate();
     slot.copy_from_slice(&new_event_data.to_le_bytes());
     crate::catalog::write_member(bridge, headers_member, &headers)?;
     Ok(true)
