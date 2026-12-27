@@ -436,6 +436,11 @@
   // Each distinct frame once; the playing one shows.
   const previewFrames = $derived([...new Set(animSteps.map((s) => s.frame))]);
   let undo = $state<Step[]>([]);
+  function matrixUndoReservations(): number[] {
+    return undo
+      .filter((step): step is Extract<Step, { t: "matrix" }> => step.t === "matrix")
+      .map((step) => step.previous);
+  }
   let edits = $state<Record<string, number>>({});
   let trainers = $state<Entry[]>([]);
   let items = $state<Entry[]>([]);
@@ -751,7 +756,7 @@
         sourceX,
         sourceZ,
         season,
-        reservedMatrixIds: undo.filter((step) => step.t === "matrix").map((step) => step.previous),
+        reservedMatrixIds: matrixUndoReservations(),
       });
       undo = [...undo.slice(-99), { t: "matrix", previous }];
       adding = null;
@@ -1227,7 +1232,7 @@
   async function writeTiles(after: TileWrite[], before: TileWrite[] | null, moves?: [Kind, number, number, number][]) {
     if (before) undo = [...undo.slice(-99), { t: "tiles", before, moves }];
     try {
-      await invoke("write_tiles", { zone: current, tiles: after, reservedMatrixIds: undo.filter((step) => step.t === "matrix").map((step) => step.previous) });
+      await invoke("write_tiles", { zone: current, tiles: after, reservedMatrixIds: matrixUndoReservations() });
       if (moves?.length) {
         const now = moves.map(([kind, index]) => {
           const ev = map!.events.find((e) => e.kind === kind && e.index === index)!;
@@ -1580,7 +1585,7 @@
     try {
       if (step.t === "tiles") {
         setLocal(step.before);
-        await invoke("write_tiles", { zone: current, tiles: step.before, reservedMatrixIds: undo.filter((step) => step.t === "matrix").map((step) => step.previous) });
+        await invoke("write_tiles", { zone: current, tiles: step.before, reservedMatrixIds: matrixUndoReservations() });
         if (step.moves?.length) {
           for (const [kind, index, x, z] of step.moves) {
             const ev = map.events.find((e) => e.kind === kind && e.index === index);
