@@ -204,14 +204,23 @@
     placeError = null;
     try {
       const names = await textBank(2, 89);
+      const previousName = allZones.find((z) => z.placeId === setup.placeId)?.place ?? "";
       if (!Number.isInteger(setup.placeId) || setup.placeId < 0 || setup.placeId >= names.length) {
         throw new Error(`The map's place-name entry ${setup.placeId} is outside text bank 89.`);
       }
       names[setup.placeId] = fromEditText(nextName);
       await saveTextBank(2, 89, names);
-      allZones = allZones.map((z) => z.placeId === setup.placeId ? { ...z, place: nextName } : z);
+      const rename = (full: string) =>
+        previousName && full.startsWith(previousName)
+          ? nextName + full.slice(previousName.length)
+          : full;
+      allZones = allZones.map((z) => z.placeId === setup.placeId
+        ? { ...z, place: nextName, name: rename(z.name) }
+        : z);
       if (selected) selected = { ...selected, place: nextName };
-      zones = zones.map((z) => z.placeId === setup.placeId ? { ...z, place: nextName } : z);
+      zones = zones.map((z) => z.placeId === setup.placeId
+        ? { ...z, place: nextName, name: rename(z.name) }
+        : z);
       await onSaved();
     } catch (e) {
       placeError = `Could not save the location name: ${String(e)}`;
@@ -260,6 +269,10 @@
 {:else}
 <div class="world">
   <section class="map">
+    <header class="builder-intro">
+      <h1>Januz Map Builder</h1>
+      <p>Choose a Pokémon Black/White map slot, give the location its Januz name, then build it using the 3D map editor.</p>
+    </header>
     {#if error}
       <p class="bad pad">{error}</p>
     {/if}
@@ -394,6 +407,20 @@
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
+  }
+  .builder-intro {
+    padding: 0.25rem 1rem 0;
+    margin: 0 auto;
+    width: min(100%, 48rem);
+  }
+  .builder-intro h1 {
+    margin: 0;
+    font-size: 1.15rem;
+  }
+  .builder-intro p {
+    margin: 0.25rem 0 0;
+    color: var(--muted);
+    font-size: 0.85rem;
   }
   .viewport {
     flex: 1;
