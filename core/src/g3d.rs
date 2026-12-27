@@ -777,13 +777,45 @@ pub fn merge_btx0_with_palettes(
         if source_info.format != Format::Direct
             && !palette_pairs.iter().any(|(texture, _)| texture == &name)
         {
-            let (source_palette, palette_bytes) =
+            let (source_palette, mut palette_bytes) =
                 palette_for_texture(&source_tex, source_info, source_pixels).ok_or_else(|| {
                     format!(
                         "{name}: source palette is missing or cannot resolve the texture's indices"
                     )
                 })?;
             let alias_name = format!("{}_pl", name);
+            // Another material may explicitly name this same canonical
+            // fallback palette while using a larger indexed texture format.
+            // Reserve enough bytes for every such material before copying it.
+            let mut required_palette_bytes = palette_bytes.len();
+            for (other_texture, other_palette) in palette_pairs {
+                if other_palette != &alias_name {
+                    continue;
+                }
+                if let Some(other_info) = source_tex
+                    .textures
+                    .iter()
+                    .find(|info| info.name == *other_texture)
+                {
+                    if other_info.format != Format::Direct {
+                        let bytes = other_info
+                            .format
+                            .colors()
+                            .checked_mul(2)
+                            .ok_or("material palette size overflows")?;
+                        required_palette_bytes = required_palette_bytes.max(bytes);
+                    }
+                }
+            }
+            if required_palette_bytes > palette_bytes.len() {
+                let available =
+                    palette_extent(&source_tex, source_palette, required_palette_bytes)
+                        .ok_or_else(|| {
+                            format!("{name}: shared material palette is truncated")
+                        })?;
+                palette_bytes = available.to_vec();
+                palette_bytes.resize(required_palette_bytes, 0);
+            }
             if let Some(existing) = destination_tex
                 .palettes
                 .iter()
@@ -1124,7 +1156,7 @@ mod tests {
     /// Two textures with different indexed formats sharing one 16-colour
     /// palette. The smaller PAL4 texture sorts first and must not truncate the
     /// palette needed later by the PAL16 texture.
-    fn sample_shared_palette() -> Vec<u8> {
+    fn sample_shared_palette(palette_name: &str) -> Vec<u8> {
         let mk_dict = |entry: usize, records: &[u8], names: &[&str]| {
             let n = names.len();
             let size = 8 + (n + 1) * 4 + 4 + records.len() + n * 16;
@@ -1154,7 +1186,7 @@ mod tests {
         texture_records.extend_from_slice(&pal16.to_le_bytes());
         texture_records.extend_from_slice(&[0; 4]);
         let td = mk_dict(8, &texture_records, &["a", "b"]);
-        let pd = mk_dict(4, &[0; 4], &["shared_pal"]);
+        let pd = mk_dict(4, &[0; 4], &[palette_name]);
         let texel_offset = 0x3C + td.len() + pd.len();
         let mut texels = vec![0x55; 16]; // PAL4: all pixels use colour 1.
         texels.extend(vec![0xFF; 32]); // PAL16: all pixels use colour 15.
@@ -1305,7 +1337,7 @@ mod tests {
     #[test]
     fn shared_palette_is_sized_for_the_largest_material_format() {
         let destination = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
-        let source = sample_shared_palette();
+        let source = sample_shared_palette("shared_pal");
         let required = vec!["a".to_string(), "b".to_string()];
         let pairs = vec![
             ("a".to_string(), "shared_pal".to_string()),
@@ -1337,6 +1369,30 @@ mod tests {
             .unwrap();
         assert_eq!(actual_a.get(1, 0), expected_a.get(1, 0));
         assert_eq!(actual_b.get(1, 0), expected_b.get(1, 0));
+    }
+
+    #[test]
+    fn fallback_palette_reserves_space_for_another_material_format() {
+        let destination = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
+        let source = sample_shared_palette("a_pl");
+        let required = vec!["a".to_string(), "b".to_string()];
+        // Material a uses the implicit "a_pl" fallback (PAL4); material b
+        // explicitly names that same palette (PAL16).
+        let pairs = vec![("b".to_string(), "a_pl".to_string())];
+        let merged =
+            merge_btx0_with_palettes(&destination, &source, &required, &pairs)
+                .unwrap()
+                .unwrap();
+        let tex = Tex0::parse(find_tex0(&merged)[0]).unwrap();
+        let source_tex = Tex0::parse(find_tex0(&source)[0]).unwrap();
+        let b_index = tex.textures.iter().position(|t| t.name == "b").unwrap();
+        let expected = source_tex
+            .decode_with_palette(1, Some("a_pl"))
+            .unwrap();
+        let actual = tex
+            .decode_with_palette(b_index, Some("a_pl"))
+            .unwrap();
+        assert_eq!(actual.get(1, 0), expected.get(1, 0));
     }
 
     #[test]
