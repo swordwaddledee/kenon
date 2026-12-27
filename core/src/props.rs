@@ -508,6 +508,9 @@ pub fn model_compatibility_issues(
     target_area: u16,
     placed: &[Prop],
 ) -> Result<Vec<String>, Error> {
+    if placed.is_empty() {
+        return Ok(Vec::new());
+    }
     let source_location = building_location(bridge, source_area)?;
     let target_location = building_location(bridge, target_area)?;
     let source_set = bridge.member(Member {
