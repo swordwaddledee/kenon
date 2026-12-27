@@ -657,12 +657,15 @@
     }
   }
 
+  const canonicalArea = (area: number) =>
+    area >= 2 && area < 0xD2 ? 2 + Math.floor((area - 2) / 4) * 4 : area;
+
   async function addProp(p: Pt) {
     if (newAssetKey === null || busy) return;
     const chosen = propLibrary.find((asset) => assetKey(asset) === newAssetKey);
     if (!chosen?.compatible || chosen.environmentArea === null) return;
-    const previousArea = themeArea ?? map?.zone.area ?? chosen.environmentArea;
-    const switchArea = chosen.environmentArea !== previousArea;
+    const previousArea = map?.zone.area ?? themeArea ?? chosen.environmentArea;
+    const switchArea = chosen.environmentArea !== canonicalArea(previousArea);
     busy = true;
     try {
       if (switchArea) {
@@ -696,7 +699,7 @@
     } catch (err) {
       if (switchArea) {
         await invoke("set_map_theme", { zone: current, area: previousArea }).catch(() => {});
-        themeArea = previousArea;
+        themeArea = canonicalArea(previousArea);
         await load();
       }
       error = String(err);
@@ -712,8 +715,8 @@
     const { sourceZone, sourceX, sourceZ } = source;
     const targetX = Math.floor(p.x / 32);
     const targetZ = Math.floor(p.z / 32);
-    const previousArea = themeArea ?? map.zone.area;
-    const switchArea = source.environmentArea !== previousArea;
+    const previousArea = map.zone.area;
+    const switchArea = source.environmentArea !== canonicalArea(previousArea);
     busy = true;
     error = null;
     try {
@@ -1580,12 +1583,7 @@
         await load();
       } else if (step.t === "theme") {
         await invoke("set_map_theme", { zone: current, area: step.previous });
-        themeArea = step.previous;
-        renderStamp++;
-        await load();
-      } else if (step.t === "theme") {
-        await invoke("set_map_theme", { zone: current, area: step.previous });
-        themeArea = step.previous;
+        themeArea = canonicalArea(step.previous);
         renderStamp++;
         await load();
       } else if (step.t === "prop") {
