@@ -1646,7 +1646,8 @@
         await load();
       } else if (step.t === "prop") {
         const pr = placed.find((q) => q.chunk === step.chunk && q.index === step.index);
-        if (pr) {
+        if (!pr) throw new Error("Cannot undo this object edit because the placed object is no longer present.");
+        {
           const [chunk, index] = await invoke<[number, number]>("set_prop", {
             zone: current,
             prop: pr,
