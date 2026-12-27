@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { asset } from "../lib/backend";
+  import { asset, saveTextBank, textBank } from "../lib/backend";
+  import { fromEditText } from "../lib/msgtokens";
   import { once } from "morphe/cache.svelte";
   import { tableEntries, type Entry } from "../lib/tables";
   import { play } from "../lib/sfx";
@@ -29,10 +30,12 @@
     id: number;
     name: string;
     place: string;
+    placeId: number;
   }
   interface Zone {
     id: number;
     name: string;
+    placeId: number;
     encounters: number | null;
     music: number[];
     trainers: [number, [number, number] | null][];
@@ -79,6 +82,9 @@
   let zones = $state<Zone[]>([]);
   // Every game map slot, including interiors and maps absent from the Town Map.
   let allZones = $state<ZoneSlot[]>([]);
+  let mapSetup = $state<{ zone: number; width: number; height: number; placeId: number } | null>(null);
+  let locationName = $state("");
+  let savingLocation = $state(false);
   let trainerNames = $state<Entry[]>([]);
   // The largest whole scale that fits the pane, unless the user zoomed.
   let fit = $state(3);
@@ -169,17 +175,48 @@
     const slot = allZones.find((z) => z.id === zone);
     if (!slot || loadingPlace) return;
     play("decide");
-    selected = { zone, place: slot.name, kind: "place", x: 0, y: 0, fly: false };
+    selected = { zone, place: slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
     zones = [];
+    mapSetup = null;
     placeError = null;
     loadingPlace = true;
     try {
-      zones = await invoke<Zone[]>("map_place", { zone });
-      edit(zone);
+      const [related, map] = await Promise.all([
+        invoke<Zone[]>("map_place", { zone }),
+        invoke<{ width: number; height: number; zone: { placeId: number; place: string } }>("zone_map", { zone }),
+      ]);
+      zones = related;
+      selected = { zone, place: map.zone.place || slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
+      locationName = map.zone.place || slot.place || slot.name;
+      mapSetup = { zone, width: map.width, height: map.height, placeId: map.zone.placeId };
     } catch (e) {
       placeError = String(e);
     } finally {
       loadingPlace = false;
+    }
+  }
+
+  async function saveLocationName() {
+    const setup = mapSetup;
+    const nextName = locationName.trim();
+    if (!setup || !nextName || savingLocation) return;
+    savingLocation = true;
+    placeError = null;
+    try {
+      const names = await textBank(2, 89);
+      if (!Number.isInteger(setup.placeId) || setup.placeId < 0 || setup.placeId >= names.length) {
+        throw new Error(`The map's place-name entry ${setup.placeId} is outside text bank 89.`);
+      }
+      names[setup.placeId] = fromEditText(nextName);
+      await saveTextBank(2, 89, names);
+      allZones = allZones.map((z) => z.placeId === setup.placeId ? { ...z, place: nextName } : z);
+      if (selected) selected = { ...selected, place: nextName };
+      zones = zones.map((z) => z.placeId === setup.placeId ? { ...z, place: nextName } : z);
+      await onSaved();
+    } catch (e) {
+      placeError = `Could not save the location name: ${String(e)}`;
+    } finally {
+      savingLocation = false;
     }
   }
 
@@ -230,11 +267,11 @@
     <div class="find">
       <SearchSelect
         value={selected?.zone ?? -1}
-        label="Repurpose any map slot"
+        label="Choose a map slot"
         options={[[-1, "Choose a map slot..."], ...allZones.map((z): [number, string] => [z.id, z.id + ": " + z.name])]}
         onchange={(id) => id >= 0 && chooseMapSlot(id)}
       />
-      <span class="muted">Choose an existing slot to turn it into a Januz location. This is the initial, ROM-compatible workflow.</span>
+      <span class="muted">Choose a Black/White map slot to rebuild as a Januz town, route, forest, cave, or interior.</span>
     </div>
     {#if spots.length}
       <div class="find">
@@ -278,13 +315,36 @@
 
   <aside class="details">
     {#if !selected}
-      <p class="muted pad">Choose a map slot above, or pick a location from the reference map. Any selected slot can be rebuilt as a Januz location.</p>
+      <p class="muted pad">Choose a map slot above to set up a Januz location, then open its map editor. The map below is only a reference.</p>
     {:else}
       <div class="head">
         <h2>{selected.place}</h2>
         <span class="tag">{selected.kind}</span>
         {#if selected.fly}<span class="tag" title="You can fly here">fly spot</span>{/if}
       </div>
+      {#if mapSetup}
+        <section class="window setup">
+          <h3>Januz location setup</h3>
+          <label class="field">
+            <span>Location name</span>
+            <input bind:value={locationName} maxlength="32" placeholder="e.g. Lowell" disabled={savingLocation} />
+          </label>
+          <p class="muted small">
+            This changes the game's shared place-name entry. {allZones.filter((z) => z.placeId === mapSetup?.placeId).length}
+            map slot(s) use this name, including connected interiors.
+          </p>
+          <div class="map-size">
+            <strong>{mapSetup.width} × {mapSetup.height} tiles</strong>
+            <span class="muted">Existing map footprint</span>
+          </div>
+          <div class="row-actions">
+            <button onclick={saveLocationName} disabled={savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
+              {savingLocation ? "Saving..." : "Save location name"}
+            </button>
+            <button class="primary" onclick={() => edit(mapSetup!.zone)} disabled={savingLocation}>Open map editor</button>
+          </div>
+        </section>
+      {/if}
       <div class="zones">
         {#each zones as z (z.id)}
           <div class="window zone">
@@ -421,6 +481,34 @@
   }
   .zone {
     padding: 0.5rem 0.75rem;
+  }
+  .setup {
+    margin: 0.75rem;
+    padding: 0.8rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+  .setup h3 {
+    margin: 0;
+    font-size: 0.95rem;
+  }
+  .setup .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  .map-size {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    padding: 0.45rem 0;
+    border-top: 1px solid var(--outline);
+  }
+  .row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
   }
   .zone-head {
     display: flex;
