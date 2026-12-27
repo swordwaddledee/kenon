@@ -2517,8 +2517,7 @@ async fn set_zone_place_name(
     place_id: u16,
 ) -> Result<(), String> {
     let bridge = state.need_bridge()?;
-    kenon_core::world::set_place_name(&bridge, zone, place_id)
-        .map_err(|e| e.to_string())
+    kenon_core::world::set_place_name(&bridge, zone, place_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2662,11 +2661,7 @@ async fn map_themes(
 }
 
 #[tauri::command]
-async fn set_map_theme(
-    state: State<'_, AppState>,
-    zone: usize,
-    area: u16,
-) -> Result<(), String> {
+async fn set_map_theme(state: State<'_, AppState>, zone: usize, area: u16) -> Result<(), String> {
     let bridge = state.need_bridge()?;
     kenon_core::map_assets::set_theme(&bridge, zone, area).map_err(|e| e.to_string())
 }
