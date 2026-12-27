@@ -2765,6 +2765,23 @@ async fn set_zone_matrix(
 }
 
 #[tauri::command]
+async fn restore_stamped_matrix(
+    state: State<'_, AppState>,
+    zone: usize,
+    expected_current: u16,
+    previous_matrix: u16,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::restore_stamped_matrix(
+        &bridge,
+        zone,
+        expected_current,
+        previous_matrix,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn prop_models(state: State<'_, AppState>, zone: usize) -> Result<Vec<u16>, String> {
     let bridge = state.need_bridge()?;
     kenon_core::props::prop_models(&bridge, zone).map_err(|e| e.to_string())
@@ -3861,6 +3878,7 @@ pub fn run() {
             stamp_ground_chunk,
             restore_ground_chunk_pointer,
             set_zone_matrix,
+            restore_stamped_matrix,
             resize_zone,
             ensure_private_zone_events,
             ensure_private_zone_chunks,

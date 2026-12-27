@@ -902,8 +902,10 @@ pub struct GroundChunkStamp {
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StampUndo {
-    /// Present only when the stamp had to detach a shared mode-0 matrix.
-    pub previous_matrix: Option<u16>,
+    /// Matrix ID referenced by the zone before the stamp.
+    pub previous_matrix: u16,
+    /// Matrix ID referenced by the zone after the stamp.
+    pub current_matrix: u16,
     /// Chunk referenced by the destination cell before the stamp.
     pub previous_chunk: u32,
     /// Chunk referenced by the destination cell after the stamp.
@@ -1006,7 +1008,7 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<St
     let matrix_shared = zones
         .iter()
         .any(|other| other.id != zone_id && other.matrix == old_matrix);
-    let previous_matrix = if matrix_requires_copy(current_matrix.mode, matrix_shared) {
+    let detached_matrix = if matrix_requires_copy(current_matrix.mode, matrix_shared) {
         Some(next_free_matrix_member(bridge, &reserved_matrix_ids)? as u16)
     } else {
         None
@@ -1031,7 +1033,7 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<St
         index: 0,
     };
     let mut headers = bridge.member(headers_member)?;
-    let header_slot = if previous_matrix.is_some() {
+    let header_slot = if detached_matrix.is_some() {
         let at = zone_id
             .checked_mul(ZONE_RECORD)
             .and_then(|base| base.checked_add(4))
@@ -1062,7 +1064,7 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<St
         },
         &merged,
     )?;
-    let target_matrix = previous_matrix.unwrap_or(old_matrix);
+    let target_matrix = detached_matrix.unwrap_or(old_matrix);
     crate::catalog::write_member(
         bridge,
         Member {
@@ -1071,12 +1073,13 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<St
         },
         &matrix_bytes,
     )?;
-    if let (Some(new_matrix), Some(slot)) = (previous_matrix, header_slot) {
+    if let (Some(new_matrix), Some(slot)) = (detached_matrix, header_slot) {
         slot.copy_from_slice(&new_matrix.to_le_bytes());
         crate::catalog::write_member(bridge, headers_member, &headers)?;
     }
     Ok(StampUndo {
-        previous_matrix,
+        previous_matrix: old_matrix,
+        current_matrix: target_matrix as u16,
         previous_chunk,
         current_chunk: new_chunk as u32,
     })
@@ -1195,6 +1198,68 @@ pub fn set_zone_matrix(bridge: &Bridge, zone_id: usize, matrix_id: u16) -> Resul
     }
     headers[at..at + 2].copy_from_slice(&matrix_id.to_le_bytes());
     crate::catalog::write_member(bridge, member, &headers)
+}
+
+/// Undo a stamp that detached a shared mode-0 matrix. Restore the zone's
+/// original matrix and remove the now-unreferenced override created by the stamp,
+/// returning that scarce 0..254 matrix ID to the allocator.
+pub fn restore_stamped_matrix(
+    bridge: &Bridge,
+    zone_id: usize,
+    expected_current: u16,
+    previous_matrix: u16,
+) -> Result<(), Error> {
+    if expected_current == previous_matrix {
+        return Err(Error::BadPath(
+            "matrix undo was requested for a stamp that did not detach a matrix".into(),
+        ));
+    }
+    let zones = world::zones(bridge)?;
+    let zone = zones
+        .get(zone_id)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    if zones
+        .iter()
+        .any(|other| other.id != zone_id && other.matrix == expected_current)
+    {
+        return Err(Error::BadPath(
+            "cannot undo this stamp: its detached matrix is now referenced by another zone".into(),
+        ));
+    }
+
+    let project = bridge
+        .project()
+        .cloned()
+        .ok_or_else(|| Error::BadPath("no project is open: changes need a mod to go in".into()))?;
+    let has_override = project
+        .member(MATRICES, expected_current as usize)
+        .is_some();
+
+    if zone.matrix == expected_current {
+        if !has_override {
+            return Err(Error::BadPath(
+                "cannot undo this stamp: the detached matrix override is missing".into(),
+            ));
+        }
+        set_zone_matrix(bridge, zone_id, previous_matrix)?;
+    } else if zone.matrix != previous_matrix {
+        return Err(Error::BadPath(
+            "cannot undo this stamp because the zone matrix has changed since the stamp".into(),
+        ));
+    }
+
+    // If a previous undo attempt restored the header but failed during cleanup,
+    // retrying is safe: a missing override means the slot is already released.
+    if has_override {
+        crate::catalog::revert(
+            bridge,
+            Member {
+                arc: MATRICES,
+                index: expected_current as usize,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Convert a grid-position event to a tile rectangle. Rail records reuse

@@ -183,7 +183,7 @@
     | { t: "move"; kind: Kind; index: number; x: number; z: number }
     | { t: "add"; kind: Kind; index: number }
     | { t: "prop"; chunk: number; index: number; x: number; z: number; y: number; rot: number }
-    | { t: "stamp"; targetX: number; targetZ: number; previousMatrix: number | null; previousChunk: number; currentChunk: number }
+    | { t: "stamp"; targetX: number; targetZ: number; previousMatrix: number; currentMatrix: number; previousChunk: number; currentChunk: number }
     | { t: "theme"; previous: number };
 
   const TOOLS: [Tool, string, string][] = [
@@ -438,7 +438,7 @@
   let undo = $state<Step[]>([]);
   function matrixUndoReservations(): number[] {
     return undo.flatMap((step) => {
-      if (step.t === "stamp" && step.previousMatrix !== null) return [step.previousMatrix];
+      if (step.t === "stamp" && step.currentMatrix !== step.previousMatrix) return [step.currentMatrix];
       return [];
     });
   }
@@ -750,7 +750,8 @@
       // Import dependencies into seasonal banks, or into a dedicated area's
       // one fixed bank using the season currently selected in the editor.
       const previous = await invoke<{
-        previousMatrix: number | null;
+        previousMatrix: number;
+        currentMatrix: number;
         previousChunk: number;
         currentChunk: number;
       }>("stamp_ground_chunk", {
@@ -1622,8 +1623,12 @@
         renderStamp++;
         await loadProps();
       } else if (step.t === "stamp") {
-        if (step.previousMatrix !== null) {
-          await invoke("set_zone_matrix", { zone: current, matrix: step.previousMatrix });
+        if (step.currentMatrix !== step.previousMatrix) {
+          await invoke("restore_stamped_matrix", {
+            zone: current,
+            expectedCurrent: step.currentMatrix,
+            previousMatrix: step.previousMatrix,
+          });
         } else {
           await invoke("restore_ground_chunk_pointer", {
             zone: current,
