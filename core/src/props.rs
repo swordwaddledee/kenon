@@ -338,7 +338,6 @@ pub fn prop_model_names(bridge: &Bridge, zone: usize) -> Result<Vec<(u16, String
         .collect())
 }
 
-
 /// A reusable model from any building set in the ROM. The source area is
 /// retained because model IDs are local to a building set, not global.
 #[derive(Debug, Clone, Serialize)]
@@ -375,13 +374,17 @@ pub(crate) struct BuildingLocation {
 }
 
 fn area_for_zone(bridge: &Bridge, zone: usize) -> Result<u16, Error> {
-    let headers = bridge.member(Member { arc: ZONE_HEADERS, index: 0 })?;
+    let headers = bridge.member(Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    })?;
     rd16(&headers, zone * 48 + 2).ok_or_else(|| Error::Missing(format!("zone {zone}")))
 }
 
 fn visible_member_count(bridge: &Bridge, archive: u16) -> Result<usize, Error> {
     let base = bridge.base_archive(archive)?.len();
-    let project = bridge.project()
+    let project = bridge
+        .project()
         .and_then(|project| project.last_member(archive))
         .map_or(0, |last| last.saturating_add(1));
     Ok(base.max(project))
@@ -389,7 +392,8 @@ fn visible_member_count(bridge: &Bridge, archive: u16) -> Result<usize, Error> {
 
 pub(crate) fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLocation, Error> {
     let area_file = bridge.read_file("a/0/1/3")?;
-    let rec = area_file.get(area as usize * 10..area as usize * 10 + 10)
+    let rec = area_file
+        .get(area as usize * 10..area as usize * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {area}")))?;
     let indoor = rec[6] != 0;
     let (model_archive, texture_archive) = if indoor {
@@ -416,38 +420,52 @@ pub(crate) fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLo
 
 fn texture_names(bridge: &Bridge, archive: u16, member: usize) -> Result<HashSet<String>, Error> {
     let key = format!("map-asset-textures/{archive}/{member}");
-    bridge.cached(&key, || {
-        let bytes = bridge.member(Member { arc: archive, index: member })?;
-        let mut names = HashSet::new();
-        for block in crate::g3d::find_tex0(&bytes) {
-            if let Some(tex) = crate::g3d::Tex0::parse(block) {
-                // A name alone is not enough: verify that texels and a usable
-                // palette can actually be decoded by the same code as preview.
-                for (index, info) in tex.textures.iter().enumerate() {
-                    if tex.decode(index).is_some() {
-                        names.insert(info.name.clone());
+    bridge
+        .cached(&key, || {
+            let bytes = bridge.member(Member {
+                arc: archive,
+                index: member,
+            })?;
+            let mut names = HashSet::new();
+            for block in crate::g3d::find_tex0(&bytes) {
+                if let Some(tex) = crate::g3d::Tex0::parse(block) {
+                    // A name alone is not enough: verify that texels and a usable
+                    // palette can actually be decoded by the same code as preview.
+                    for (index, info) in tex.textures.iter().enumerate() {
+                        if tex.decode(index).is_some() {
+                            names.insert(info.name.clone());
+                        }
                     }
                 }
             }
-        }
-        Ok(names)
-    }).map(|names| names.as_ref().clone())
+            Ok(names)
+        })
+        .map(|names| names.as_ref().clone())
 }
 
-fn texture_resources(bridge: &Bridge, archive: u16, member: usize) -> Result<(HashSet<String>, HashSet<String>), Error> {
+fn texture_resources(
+    bridge: &Bridge,
+    archive: u16,
+    member: usize,
+) -> Result<(HashSet<String>, HashSet<String>), Error> {
     let key = format!("map-asset-texture-resources/{archive}/{member}");
-    bridge.cached(&key, || {
-        let bytes = bridge.member(Member { arc: archive, index: member })?;
-        let mut textures = HashSet::new();
-        let mut palettes = HashSet::new();
-        for block in crate::g3d::find_tex0(&bytes) {
-            if let Some(tex) = crate::g3d::Tex0::parse(block) {
-                textures.extend(tex.textures.iter().map(|info| info.name.clone()));
-                palettes.extend(tex.palettes.iter().map(|info| info.name.clone()));
+    bridge
+        .cached(&key, || {
+            let bytes = bridge.member(Member {
+                arc: archive,
+                index: member,
+            })?;
+            let mut textures = HashSet::new();
+            let mut palettes = HashSet::new();
+            for block in crate::g3d::find_tex0(&bytes) {
+                if let Some(tex) = crate::g3d::Tex0::parse(block) {
+                    textures.extend(tex.textures.iter().map(|info| info.name.clone()));
+                    palettes.extend(tex.palettes.iter().map(|info| info.name.clone()));
+                }
             }
-        }
-        Ok((textures, palettes))
-    }).map(|resources| resources.as_ref().clone())
+            Ok((textures, palettes))
+        })
+        .map(|resources| resources.as_ref().clone())
 }
 
 struct ModelRecord {
@@ -460,27 +478,44 @@ struct ModelRecord {
 
 fn model_records(bytes: &[u8]) -> Vec<ModelRecord> {
     let count = bytes.get(2).copied().unwrap_or(0) as usize / 2;
-    (0..count).filter_map(|i| {
-        let def = rd32(bytes, 4 + i * 4)? as usize;
-        let file = rd32(bytes, 4 + (count + i) * 4)? as usize;
-        let id = rd16(bytes, def)?;
-        let size = rd32(bytes, file + 8)? as usize;
-        if size < 16 { return None; }
-        let model_bytes = bytes.get(file..file.checked_add(size)?)?.to_vec();
-        let model = crate::nsbmd::parse(&model_bytes)?;
-        let textures = model.materials.iter().filter_map(|material| material.texture.clone()).collect();
-        let palette_pairs = model.materials.iter().filter_map(|material| {
-            Some((material.texture.clone()?, material.palette.clone()?))
-        }).collect();
-        Some(ModelRecord { id, name: model.name, bytes: model_bytes, textures, palette_pairs })
-    }).collect()
+    (0..count)
+        .filter_map(|i| {
+            let def = rd32(bytes, 4 + i * 4)? as usize;
+            let file = rd32(bytes, 4 + (count + i) * 4)? as usize;
+            let id = rd16(bytes, def)?;
+            let size = rd32(bytes, file + 8)? as usize;
+            if size < 16 {
+                return None;
+            }
+            let model_bytes = bytes.get(file..file.checked_add(size)?)?.to_vec();
+            let model = crate::nsbmd::parse(&model_bytes)?;
+            let textures = model
+                .materials
+                .iter()
+                .filter_map(|material| material.texture.clone())
+                .collect();
+            let palette_pairs = model
+                .materials
+                .iter()
+                .filter_map(|material| Some((material.texture.clone()?, material.palette.clone()?)))
+                .collect();
+            Some(ModelRecord {
+                id,
+                name: model.name,
+                bytes: model_bytes,
+                textures,
+                palette_pairs,
+            })
+        })
+        .collect()
 }
 
 /// Models from every outdoor and indoor building set whose named material
 /// textures all exist in this map's building texture archive.
 pub fn prop_library(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Error> {
     let key = format!("map-asset-prop-library/{zone}");
-    bridge.cached(&key, || prop_library_uncached(bridge, zone))
+    bridge
+        .cached(&key, || prop_library_uncached(bridge, zone))
         .map(|assets| assets.as_ref().clone())
 }
 
@@ -501,50 +536,72 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
     let mut target_textures_by_area = Vec::new();
     for theme in &candidate_themes {
         let location = building_location(bridge, theme.area)?;
-        if let Ok(available) = texture_names(
-            bridge,
-            location.texture_archive,
-            location.texture_member,
-        ) {
+        if let Ok(available) =
+            texture_names(bridge, location.texture_archive, location.texture_member)
+        {
             target_textures_by_area.push((theme.area, available));
         }
     }
-    let area_file = bridge.source().read("a/0/1/3")
+    let area_file = bridge
+        .source()
+        .read("a/0/1/3")
         .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
     let area_count = area_file.len() / 10;
     let zones = crate::world::zones(bridge)?;
     let mut names_by_area = BTreeMap::<u16, String>::new();
     for z in zones.iter() {
-        let area = if (2..0xD2).contains(&z.area) { 2 + ((z.area - 2) / 4) * 4 } else { z.area };
+        let area = if (2..0xD2).contains(&z.area) {
+            2 + ((z.area - 2) / 4) * 4
+        } else {
+            z.area
+        };
         names_by_area.entry(area).or_insert_with(|| z.name.clone());
     }
 
     let mut areas = std::collections::BTreeSet::new();
     areas.insert(0u16);
     areas.insert(1u16);
-    for area in (2..0xD2).step_by(4) { areas.insert(area); }
-    for area in 0xD2..area_count { areas.insert(area as u16); }
+    for area in (2..0xD2).step_by(4) {
+        areas.insert(area);
+    }
+    for area in 0xD2..area_count {
+        areas.insert(area as u16);
+    }
     areas.insert(if (2..0xD2).contains(&target_area) {
         2 + ((target_area - 2) / 4) * 4
-    } else { target_area });
+    } else {
+        target_area
+    });
 
     let mut out = Vec::new();
     for area in areas {
-        let Ok(location) = building_location(bridge, area) else { continue };
-        let Ok(set) = bridge.member(Member { arc: location.model_archive, index: location.model_member }) else { continue };
-        let source_name = names_by_area.get(&area).cloned().unwrap_or_else(|| format!("Area {area}"));
-        let source_texture_bank = bridge.member(Member {
-            arc: location.texture_archive,
-            index: location.texture_member,
-        }).ok();
-        let (source_textures, source_palettes) = texture_resources(
-            bridge,
-            location.texture_archive,
-            location.texture_member,
-        ).unwrap_or_default();
+        let Ok(location) = building_location(bridge, area) else {
+            continue;
+        };
+        let Ok(set) = bridge.member(Member {
+            arc: location.model_archive,
+            index: location.model_member,
+        }) else {
+            continue;
+        };
+        let source_name = names_by_area
+            .get(&area)
+            .cloned()
+            .unwrap_or_else(|| format!("Area {area}"));
+        let source_texture_bank = bridge
+            .member(Member {
+                arc: location.texture_archive,
+                index: location.texture_member,
+            })
+            .ok();
+        let (source_textures, source_palettes) =
+            texture_resources(bridge, location.texture_archive, location.texture_member)
+                .unwrap_or_default();
         for model in model_records(&set) {
             let missing_source_textures: Vec<String> = {
-                let mut missing: Vec<String> = model.textures.iter()
+                let mut missing: Vec<String> = model
+                    .textures
+                    .iter()
                     .filter(|name| !source_textures.contains(*name))
                     .cloned()
                     .collect();
@@ -553,7 +610,9 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 missing
             };
             let missing_source_palettes: Vec<String> = {
-                let mut missing: Vec<String> = model.palette_pairs.iter()
+                let mut missing: Vec<String> = model
+                    .palette_pairs
+                    .iter()
                     .map(|(_, palette)| palette)
                     .filter(|name| !source_palettes.contains(*name))
                     .cloned()
@@ -563,7 +622,9 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 missing
             };
             let missing_current: Vec<String> = {
-                let mut missing: Vec<String> = model.textures.iter()
+                let mut missing: Vec<String> = model
+                    .textures
+                    .iter()
                     .filter(|name| !current_texture_resources.contains(*name))
                     .cloned()
                     .collect();
@@ -572,7 +633,9 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 missing
             };
             let requires_palette_import: Vec<String> = {
-                let mut missing: Vec<String> = model.palette_pairs.iter()
+                let mut missing: Vec<String> = model
+                    .palette_pairs
+                    .iter()
                     .map(|(_, palette)| palette)
                     .filter(|name| !current_palette_resources.contains(*name))
                     .cloned()
@@ -583,17 +646,26 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
             };
             let mut source_blockers = Vec::new();
             if !missing_source_textures.is_empty() {
-                source_blockers.push(format!("missing source textures: {}", missing_source_textures.join(", ")));
+                source_blockers.push(format!(
+                    "missing source textures: {}",
+                    missing_source_textures.join(", ")
+                ));
             }
             if !missing_source_palettes.is_empty() {
-                source_blockers.push(format!("missing source palettes: {}", missing_source_palettes.join(", ")));
+                source_blockers.push(format!(
+                    "missing source palettes: {}",
+                    missing_source_palettes.join(", ")
+                ));
             }
-            let mut import_blocker = (!source_blockers.is_empty()).then(|| source_blockers.join("; "));
+            let mut import_blocker =
+                (!source_blockers.is_empty()).then(|| source_blockers.join("; "));
             if import_blocker.is_none() && !model.textures.is_empty() {
                 let required: Vec<String> = model.textures.iter().cloned().collect();
                 let pairs: Vec<(String, String)> = model.palette_pairs.iter().cloned().collect();
                 import_blocker = match &source_texture_bank {
-                    Some(bank) => crate::g3d::validate_btx0_dependencies(bank, &required, &pairs).err(),
+                    Some(bank) => {
+                        crate::g3d::validate_btx0_dependencies(bank, &required, &pairs).err()
+                    }
                     None => Some("could not read the source building texture bank".into()),
                 };
             }
@@ -627,7 +699,12 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
             });
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source_area.cmp(&b.source_area)).then_with(|| a.model.cmp(&b.model)));
+    out.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.source_area.cmp(&b.source_area))
+            .then_with(|| a.model.cmp(&b.model))
+    });
     Ok(out)
 }
 
@@ -635,8 +712,14 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
 /// placed object IDs stable when the map's area theme is changed.
 pub fn prop_model_names_for_area(bridge: &Bridge, area: u16) -> Result<Vec<(u16, String)>, Error> {
     let location = building_location(bridge, area)?;
-    let bytes = bridge.member(Member { arc: location.model_archive, index: location.model_member })?;
-    Ok(model_records(&bytes).into_iter().map(|m| (m.id, m.name)).collect())
+    let bytes = bridge.member(Member {
+        arc: location.model_archive,
+        index: location.model_member,
+    })?;
+    Ok(model_records(&bytes)
+        .into_iter()
+        .map(|m| (m.id, m.name))
+        .collect())
 }
 
 /// Checks whether the model IDs used by placed objects still identify the
@@ -709,7 +792,8 @@ pub fn import_prop_model(
         arc: target_location.model_archive,
         index: target_location.model_member,
     })?;
-    let source = model_records(&source_set).into_iter()
+    let source = model_records(&source_set)
+        .into_iter()
         .find(|m| m.id == source_model)
         .ok_or_else(|| Error::Missing(format!("model {source_model} in area {source_area}")))?;
     let source_texture_bank = bridge.member(Member {
@@ -730,20 +814,29 @@ pub fn import_prop_model(
         &source_texture_bank,
         &required,
         &palette_pairs,
-    ).map_err(Error::BadPath)?;
+    )
+    .map_err(Error::BadPath)?;
 
     // Prepare the model-set change before writing either resource. Texture
     // dependencies are written first so a visible model never points at a
     // texture bank that has not yet been updated.
     let existing = model_records(&target_set);
-    let existing_id = existing.iter().find(|m| m.bytes == source.bytes).map(|m| m.id);
+    let existing_id = existing
+        .iter()
+        .find(|m| m.bytes == source.bytes)
+        .map(|m| m.id);
     let updated_model_set = if existing_id.is_none() {
         let used: HashSet<u16> = existing.iter().map(|m| m.id).collect();
         let new_id = (1u32..=u16::MAX as u32)
             .map(|id| id as u16)
             .find(|id| !used.contains(id))
-            .ok_or_else(|| Error::BadPath("the destination building set has no free model IDs".into()))?;
-        Some((new_id, append_model_set(&target_set, new_id, &source.bytes)?))
+            .ok_or_else(|| {
+                Error::BadPath("the destination building set has no free model IDs".into())
+            })?;
+        Some((
+            new_id,
+            append_model_set(&target_set, new_id, &source.bytes)?,
+        ))
     } else {
         None
     };
@@ -763,7 +856,11 @@ pub fn import_prop_model(
             if merged_textures.is_some() {
                 // Best-effort rollback: do not leave newly appended texture
                 // resources behind when the model-set write itself fails.
-                let _ = crate::catalog::write_member(bridge, target_texture_member, &target_texture_bank);
+                let _ = crate::catalog::write_member(
+                    bridge,
+                    target_texture_member,
+                    &target_texture_bank,
+                );
             }
             return Err(error);
         }
@@ -777,26 +874,45 @@ pub fn import_prop_model(
 /// offsets and n BMD0 offsets. Inserting one table entry grows that offset
 /// table by eight bytes, so every old absolute offset is advanced by eight.
 fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error> {
-    let doubled = *set.get(2).ok_or_else(|| Error::Format("building set has no model count".into()))? as usize;
+    let doubled = *set
+        .get(2)
+        .ok_or_else(|| Error::Format("building set has no model count".into()))?
+        as usize;
     if doubled % 2 != 0 {
         return Err(Error::Format("building set model count is not even".into()));
     }
     let count = doubled / 2;
     if count >= 127 {
-        return Err(Error::BadPath("this building set cannot hold another model record".into()));
+        return Err(Error::BadPath(
+            "this building set cannot hold another model record".into(),
+        ));
     }
     let old_header = 4 + count * 8;
     if set.len() < old_header {
-        return Err(Error::Format("building set offset table is truncated".into()));
+        return Err(Error::Format(
+            "building set offset table is truncated".into(),
+        ));
     }
-    let defs = (0..count).map(|i| rd32(set, 4 + i * 4)
-        .ok_or_else(|| Error::Format("building set definition offset is missing".into())))
+    let defs = (0..count)
+        .map(|i| {
+            rd32(set, 4 + i * 4)
+                .ok_or_else(|| Error::Format("building set definition offset is missing".into()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let files = (0..count).map(|i| rd32(set, 4 + (count + i) * 4)
-        .ok_or_else(|| Error::Format("building set model offset is missing".into())))
+    let files = (0..count)
+        .map(|i| {
+            rd32(set, 4 + (count + i) * 4)
+                .ok_or_else(|| Error::Format("building set model offset is missing".into()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    if defs.iter().chain(files.iter()).any(|&offset| (offset as usize) < old_header || (offset as usize) >= set.len()) {
-        return Err(Error::Format("building set contains an invalid model offset".into()));
+    if defs
+        .iter()
+        .chain(files.iter())
+        .any(|&offset| (offset as usize) < old_header || (offset as usize) >= set.len())
+    {
+        return Err(Error::Format(
+            "building set contains an invalid model offset".into(),
+        ));
     }
 
     let new_count = count + 1;

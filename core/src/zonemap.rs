@@ -88,9 +88,7 @@ fn prop_footprint_fits(
             }
         }
     }
-    left >= -0.001 && top >= -0.001
-        && right <= map_width + 0.001
-        && bottom <= map_height + 0.001
+    left >= -0.001 && top >= -0.001 && right <= map_width + 0.001 && bottom <= map_height + 0.001
 }
 
 /// Check a zone-header start coordinate in both observed map-coordinate
@@ -108,9 +106,7 @@ fn start_axis_fits(value: i32, origin_chunks: usize, old_chunks: usize, new_chun
     if value < old_extent && value >= new_extent {
         return false;
     }
-    if value >= origin && value < origin + old_extent
-        && value - origin >= new_extent
-    {
+    if value >= origin && value < origin + old_extent && value - origin >= new_extent {
         return false;
     }
     // Values outside either map-coordinate range are treated as rail metadata.
@@ -241,23 +237,29 @@ pub fn zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<Vec<(usize, usize,
         .collect())
 }
 
-
 /// The byte range occupied by a chunk's final object section.
 pub(crate) fn chunk_object_span(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
-    let n = rd16(bytes, 2).ok_or_else(|| Error::Format("map chunk has no section count".into()))? as usize;
+    let n = rd16(bytes, 2).ok_or_else(|| Error::Format("map chunk has no section count".into()))?
+        as usize;
     if n == 0 {
         return Err(Error::Format("map chunk has no object section".into()));
     }
     let start = rd32(bytes, 4 + (n - 1) * 4)
-        .ok_or_else(|| Error::Format("map chunk object section has no start".into()))? as usize;
+        .ok_or_else(|| Error::Format("map chunk object section has no start".into()))?
+        as usize;
     let end = rd32(bytes, 4 + n * 4)
-        .ok_or_else(|| Error::Format("map chunk object section has no end".into()))? as usize;
+        .ok_or_else(|| Error::Format("map chunk object section has no end".into()))?
+        as usize;
     if start.checked_add(4).is_none_or(|v| v > end) || end > bytes.len() {
-        return Err(Error::Format("map chunk object section is out of bounds".into()));
+        return Err(Error::Format(
+            "map chunk object section is out of bounds".into(),
+        ));
     }
     let count = rd32(bytes, start)
-        .ok_or_else(|| Error::Format("map chunk object count is missing".into()))? as usize;
-    let record_bytes = count.checked_mul(16)
+        .ok_or_else(|| Error::Format("map chunk object count is missing".into()))?
+        as usize;
+    let record_bytes = count
+        .checked_mul(16)
         .and_then(|size| start.checked_add(4)?.checked_add(size))
         .ok_or_else(|| Error::Format("map chunk object list size overflows".into()))?;
     if record_bytes > end {
@@ -311,7 +313,6 @@ fn chunk_without_objects(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-
 /// Resizes one selected zone to a rectangular grid of 32x32 map chunks.
 /// Every cell receives its own chunk copy, so painting or placing objects in
 /// one cell cannot alter another cell or a source asset used by another map.
@@ -325,34 +326,42 @@ pub fn resize_zone(
     height_chunks: usize,
 ) -> Result<u16, Error> {
     const MAX_CHUNKS: usize = 30;
-    if width_chunks == 0 || height_chunks == 0
-        || width_chunks > MAX_CHUNKS || height_chunks > MAX_CHUNKS
+    if width_chunks == 0
+        || height_chunks == 0
+        || width_chunks > MAX_CHUNKS
+        || height_chunks > MAX_CHUNKS
     {
         return Err(Error::BadPath(format!(
             "map dimensions must be between 1 and {MAX_CHUNKS} chunks per side"
         )));
     }
     let zones = world::zones(bridge)?;
-    let zone = zones.get(zone_id)
+    let zone = zones
+        .get(zone_id)
         .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
     let old_matrix_id = zone.matrix;
     let old_matrix = matrix(bridge, old_matrix_id)?;
-    let old_bytes = bridge.member(Member { arc: MATRICES, index: old_matrix_id as usize })?;
+    let old_bytes = bridge.member(Member {
+        arc: MATRICES,
+        index: old_matrix_id as usize,
+    })?;
 
     let mut owned = Vec::new();
     for i in 0..old_matrix.width.saturating_mul(old_matrix.height) {
-        let Some(&chunk) = old_matrix.chunks.get(i) else { continue };
-        if chunk == u32::MAX { continue; }
-        if old_matrix.mode == 1
-            && old_matrix.zones.get(i) != Some(&(zone_id as u32))
-        {
+        let Some(&chunk) = old_matrix.chunks.get(i) else {
+            continue;
+        };
+        if chunk == u32::MAX {
+            continue;
+        }
+        if old_matrix.mode == 1 && old_matrix.zones.get(i) != Some(&(zone_id as u32)) {
             continue;
         }
         owned.push((i % old_matrix.width, i / old_matrix.width, chunk as usize));
     }
     if owned.is_empty() {
         return Err(Error::BadPath(
-            "this map has no existing 3D ground chunk to use as a template".into()
+            "this map has no existing 3D ground chunk to use as a template".into(),
         ));
     }
     let min_x = owned.iter().map(|p| p.0).min().unwrap_or(0);
@@ -364,14 +373,17 @@ pub fn resize_zone(
 
     // Keep the current matrix offset so the zone's event coordinates and
     // header spawn position remain in the same coordinate system.
-    let matrix_width = min_x.checked_add(width_chunks)
+    let matrix_width = min_x
+        .checked_add(width_chunks)
         .ok_or_else(|| Error::BadPath("map matrix width overflows".into()))?;
-    let matrix_height = min_z.checked_add(height_chunks)
+    let matrix_height = min_z
+        .checked_add(height_chunks)
         .ok_or_else(|| Error::BadPath("map matrix height overflows".into()))?;
     if matrix_width > MAX_CHUNKS || matrix_height > MAX_CHUNKS {
         return Err(Error::BadPath(format!(
             "this map's existing matrix offset leaves room for at most {}x{} chunks",
-            MAX_CHUNKS.saturating_sub(min_x), MAX_CHUNKS.saturating_sub(min_z)
+            MAX_CHUNKS.saturating_sub(min_x),
+            MAX_CHUNKS.saturating_sub(min_z)
         )));
     }
 
@@ -390,7 +402,8 @@ pub fn resize_zone(
             if right > new_width || bottom > new_height {
                 return Err(Error::BadPath(format!(
                     "cannot shrink this map: {} event {} would fall outside the new footprint",
-                    event.kind, event.index + 1
+                    event.kind,
+                    event.index + 1
                 )));
             }
         }
@@ -401,12 +414,7 @@ pub fn resize_zone(
                     "cannot safely shrink this map: could not determine the footprint of placed model {} ({error})",
                     prop.model
                 )))?;
-            if !prop_footprint_fits(
-                &prop,
-                &footprint,
-                new_width as f32,
-                new_height as f32,
-            ) {
+            if !prop_footprint_fits(&prop, &footprint, new_width as f32, new_height as f32) {
                 return Err(Error::BadPath(format!(
                     "cannot shrink this map: placed model {} at ({:.1}, {:.1}) would fall outside the new footprint",
                     prop.model, prop.x, prop.z
@@ -414,11 +422,15 @@ pub fn resize_zone(
             }
         }
 
-        let headers = bridge.member(Member { arc: ZONE_HEADERS, index: 0 })?;
+        let headers = bridge.member(Member {
+            arc: ZONE_HEADERS,
+            index: 0,
+        })?;
         let header_at = zone_id * ZONE_RECORD;
         let start_x = rd32(&headers, header_at + 0x24).unwrap_or(u32::MAX) as i32;
         let start_z = rd32(&headers, header_at + 0x2C).unwrap_or(u32::MAX) as i32;
-        if start_x >= 0 && start_z >= 0
+        if start_x >= 0
+            && start_z >= 0
             && (!start_axis_fits(start_x, min_x, old_width, width_chunks)
                 || !start_axis_fits(start_z, min_z, old_height, height_chunks))
         {
@@ -432,25 +444,34 @@ pub fn resize_zone(
     // current map for one, rather than guessing an asset from another area.
     let mut template = None;
     for &(_, _, source_id) in &owned {
-        let Ok(bytes) = bridge.member(Member { arc: CHUNKS, index: source_id }) else {
+        let Ok(bytes) = bridge.member(Member {
+            arc: CHUNKS,
+            index: source_id,
+        }) else {
             continue;
         };
-        if chunk_grid(&bytes).is_some_and(|(_, w, h)| {
-            w == CHUNK_TILES as u16 && h == CHUNK_TILES as u16
-        }) && chunk_object_span(&bytes).is_ok() {
+        if chunk_grid(&bytes)
+            .is_some_and(|(_, w, h)| w == CHUNK_TILES as u16 && h == CHUNK_TILES as u16)
+            && chunk_object_span(&bytes).is_ok()
+        {
             template = Some(bytes);
             break;
         }
     }
-    let template = template.ok_or_else(|| Error::BadPath(
-        "this map has no valid 32x32 ground chunk that can be cloned".into()
-    ))?;
+    let template = template.ok_or_else(|| {
+        Error::BadPath("this map has no valid 32x32 ground chunk that can be cloned".into())
+    })?;
     let empty_template = chunk_without_objects(&template)?;
 
-    let cell_count = matrix_width.checked_mul(matrix_height)
+    let cell_count = matrix_width
+        .checked_mul(matrix_height)
         .ok_or_else(|| Error::BadPath("map matrix cell count overflows".into()))?;
-    let matrix_len = 8usize.checked_add(cell_count.checked_mul(4)
-        .ok_or_else(|| Error::BadPath("map matrix size overflows".into()))?)
+    let matrix_len = 8usize
+        .checked_add(
+            cell_count
+                .checked_mul(4)
+                .ok_or_else(|| Error::BadPath("map matrix size overflows".into()))?,
+        )
         .ok_or_else(|| Error::BadPath("map matrix size overflows".into()))?;
     let mut matrix_bytes = vec![0u8; matrix_len];
     // 0xFFFFFFFF is the game's empty-cell marker; zero would point at chunk 0.
@@ -479,7 +500,7 @@ pub fn resize_zone(
     // The zone header's matrixId field is 0..254 in Black/White.
     if new_matrix_id >= 255 {
         return Err(Error::BadPath(
-            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
+            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
         ));
     }
     let mut next_chunk = next_archive_member(bridge, CHUNKS)?;
@@ -489,7 +510,10 @@ pub fn resize_zone(
             let matrix_cell = (min_z + local_z) * matrix_width + min_x + local_x;
             let chunk_bytes = match sources.get(&local_cell).copied() {
                 Some(source) => {
-                    let bytes = bridge.member(Member { arc: CHUNKS, index: source })?;
+                    let bytes = bridge.member(Member {
+                        arc: CHUNKS,
+                        index: source,
+                    })?;
                     let Some((_, w, h)) = chunk_grid(&bytes) else {
                         return Err(Error::BadPath(format!(
                             "source map chunk {source} has no editable ground grid"
@@ -507,13 +531,18 @@ pub fn resize_zone(
                 None => empty_template.clone(),
             };
             if next_chunk >= u32::MAX as usize {
-                return Err(Error::BadPath("no free ground chunk member index remains".into()));
+                return Err(Error::BadPath(
+                    "no free ground chunk member index remains".into(),
+                ));
             }
             let chunk_id = next_chunk;
             next_chunk += 1;
             crate::catalog::write_member(
                 bridge,
-                Member { arc: CHUNKS, index: chunk_id },
+                Member {
+                    arc: CHUNKS,
+                    index: chunk_id,
+                },
                 &chunk_bytes,
             )?;
             let at = 8 + matrix_cell * 4;
@@ -523,17 +552,35 @@ pub fn resize_zone(
 
     crate::catalog::write_member(
         bridge,
-        Member { arc: MATRICES, index: new_matrix_id },
+        Member {
+            arc: MATRICES,
+            index: new_matrix_id,
+        },
         &matrix_bytes,
     )?;
-    let headers_member = Member { arc: ZONE_HEADERS, index: 0 };
+    let headers_member = Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    };
     let mut headers = bridge.member(headers_member)?;
     let at = zone_id * ZONE_RECORD + 4;
-    let slot = headers.get_mut(at..at + 2)
+    let slot = headers
+        .get_mut(at..at + 2)
         .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
     slot.copy_from_slice(&(new_matrix_id as u16).to_le_bytes());
     crate::catalog::write_member(bridge, headers_member, &headers)?;
     Ok(old_matrix_id)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GroundChunkStamp {
+    pub zone_id: usize,
+    pub target_x: usize,
+    pub target_z: usize,
+    pub source_zone: usize,
+    pub source_x: usize,
+    pub source_z: usize,
+    pub season: usize,
 }
 
 /// Replace one 32 by 32 cell with a reusable chunk from any other map.
@@ -542,60 +589,90 @@ pub fn resize_zone(
 /// Returns the old matrix id for an undo operation.
 pub fn stamp_ground_chunk(
     bridge: &Bridge,
-    zone_id: usize,
-    target_x: usize,
-    target_z: usize,
-    source_zone: usize,
-    source_x: usize,
-    source_z: usize,
-    season: usize,
+    stamp: GroundChunkStamp,
 ) -> Result<u16, Error> {
+    let GroundChunkStamp {
+        zone_id,
+        target_x,
+        target_z,
+        source_zone,
+        source_x,
+        source_z,
+        season,
+    } = stamp;
     let zones = world::zones(bridge)?;
-    let zone = zones.get(zone_id)
+    let zone = zones
+        .get(zone_id)
         .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
     let source_chunks = zone_chunks(bridge, source_zone)?;
-    let source_chunk = source_chunks.iter()
+    let source_chunk = source_chunks
+        .iter()
         .find(|(x, z, _)| *x == source_x && *z == source_z)
         .map(|(_, _, chunk)| *chunk)
-        .ok_or_else(|| Error::Missing(format!("ground chunk {source_zone}:{source_x},{source_z}")))?;
+        .ok_or_else(|| {
+            Error::Missing(format!("ground chunk {source_zone}:{source_x},{source_z}"))
+        })?;
 
     let old_matrix = zone.matrix;
     let current_matrix = matrix(bridge, old_matrix)?;
     let owned: Vec<(usize, usize)> = (0..current_matrix.width * current_matrix.height)
         .filter(|&i| current_matrix.chunks[i] != u32::MAX)
-        .filter(|&i| current_matrix.mode != 1
-            || current_matrix.zones.get(i) == Some(&(zone_id as u32)))
+        .filter(|&i| {
+            current_matrix.mode != 1 || current_matrix.zones.get(i) == Some(&(zone_id as u32))
+        })
         .map(|i| (i % current_matrix.width, i / current_matrix.width))
         .collect();
-    let cx0 = owned.iter().map(|p| p.0).min()
+    let cx0 = owned
+        .iter()
+        .map(|p| p.0)
+        .min()
         .ok_or_else(|| Error::Format(format!("zone {zone_id} has no map chunks")))?;
-    let cz0 = owned.iter().map(|p| p.1).min()
+    let cz0 = owned
+        .iter()
+        .map(|p| p.1)
+        .min()
         .ok_or_else(|| Error::Format(format!("zone {zone_id} has no map chunks")))?;
     let width = owned.iter().map(|p| p.0).max().unwrap_or(cx0) + 1 - cx0;
     let height = owned.iter().map(|p| p.1).max().unwrap_or(cz0) + 1 - cz0;
     if target_x >= width || target_z >= height {
-        return Err(Error::BadPath("ground stamp is outside this map's chunk grid".into()));
+        return Err(Error::BadPath(
+            "ground stamp is outside this map's chunk grid".into(),
+        ));
     }
     let matrix_cell = (cz0 + target_z) * current_matrix.width + (cx0 + target_x);
     if current_matrix.chunks.get(matrix_cell).copied() == Some(u32::MAX)
         || (current_matrix.mode == 1
             && current_matrix.zones.get(matrix_cell) != Some(&(zone_id as u32)))
     {
-        return Err(Error::BadPath("there is no map chunk at the selected destination cell".into()));
+        return Err(Error::BadPath(
+            "there is no map chunk at the selected destination cell".into(),
+        ));
     }
     let destination_chunk = current_matrix.chunks[matrix_cell] as usize;
-    let ground = bridge.member(Member { arc: CHUNKS, index: source_chunk })?;
-    let destination = bridge.member(Member { arc: CHUNKS, index: destination_chunk })?;
+    let ground = bridge.member(Member {
+        arc: CHUNKS,
+        index: source_chunk,
+    })?;
+    let destination = bridge.member(Member {
+        arc: CHUNKS,
+        index: destination_chunk,
+    })?;
     let Some((_, gw, gh)) = chunk_grid(&ground) else {
-        return Err(Error::Format("source chunk has no 32 by 32 ground grid".into()));
+        return Err(Error::Format(
+            "source chunk has no 32 by 32 ground grid".into(),
+        ));
     };
     let Some((_, dw, dh)) = chunk_grid(&destination) else {
-        return Err(Error::Format("destination chunk has no editable ground grid".into()));
+        return Err(Error::Format(
+            "destination chunk has no editable ground grid".into(),
+        ));
     };
     if (gw, gh) != (CHUNK_TILES as u16, CHUNK_TILES as u16)
         || (dw, dh) != (CHUNK_TILES as u16, CHUNK_TILES as u16)
     {
-        return Err(Error::BadPath("ground stamps require 32 by 32 source and destination chunks".into()));
+        return Err(Error::BadPath(
+            "ground stamps require 32 by 32 source and destination chunks".into(),
+        ));
     }
     let merged = ground_with_destination_objects(&ground, &destination)?;
 
@@ -606,15 +683,19 @@ pub fn stamp_ground_chunk(
     if new_chunk >= u32::MAX as usize {
         return Err(Error::BadPath("no free chunk member index remains".into()));
     }
-    let mut matrix_bytes = bridge.member(Member { arc: MATRICES, index: old_matrix as usize })?;
+    let mut matrix_bytes = bridge.member(Member {
+        arc: MATRICES,
+        index: old_matrix as usize,
+    })?;
     let chunk_at = 8 + matrix_cell * 4;
-    let chunk_slot = matrix_bytes.get_mut(chunk_at..chunk_at + 4)
+    let chunk_slot = matrix_bytes
+        .get_mut(chunk_at..chunk_at + 4)
         .ok_or_else(|| Error::Format("map matrix chunk table is truncated".into()))?;
     chunk_slot.copy_from_slice(&(new_chunk as u32).to_le_bytes());
     let new_matrix = next_archive_member(bridge, MATRICES)?;
     if new_matrix >= 255 {
         return Err(Error::BadPath(
-            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
+            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
         ));
     }
 
@@ -629,14 +710,27 @@ pub fn stamp_ground_chunk(
     )?;
 
     // The dependencies are available before the new chunk becomes reachable.
-    crate::catalog::write_member(bridge, Member { arc: CHUNKS, index: new_chunk }, &merged)?;
     crate::catalog::write_member(
         bridge,
-        Member { arc: MATRICES, index: new_matrix },
+        Member {
+            arc: CHUNKS,
+            index: new_chunk,
+        },
+        &merged,
+    )?;
+    crate::catalog::write_member(
+        bridge,
+        Member {
+            arc: MATRICES,
+            index: new_matrix,
+        },
         &matrix_bytes,
     )?;
 
-    let headers_member = Member { arc: ZONE_HEADERS, index: 0 };
+    let headers_member = Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    };
     let mut headers = bridge.member(headers_member)?;
     let at = zone_id * ZONE_RECORD + 4;
     if at + 2 > headers.len() {
@@ -650,7 +744,10 @@ pub fn stamp_ground_chunk(
 /// Restore a zone's prior matrix reference. Used by the editor's undo stack;
 /// the old matrix and its chunk members are never modified by stamping.
 pub fn set_zone_matrix(bridge: &Bridge, zone_id: usize, matrix_id: u16) -> Result<(), Error> {
-    let member = Member { arc: ZONE_HEADERS, index: 0 };
+    let member = Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    };
     let mut headers = bridge.member(member)?;
     let at = zone_id * ZONE_RECORD + 4;
     if at + 2 > headers.len() {
@@ -659,7 +756,6 @@ pub fn set_zone_matrix(bridge: &Bridge, zone_id: usize, matrix_id: u16) -> Resul
     headers[at..at + 2].copy_from_slice(&matrix_id.to_le_bytes());
     crate::catalog::write_member(bridge, member, &headers)
 }
-
 
 /// A zone's map and events.
 pub fn zone_map(bridge: &Bridge, zone_id: usize) -> Result<ZoneMap, Error> {
@@ -1006,24 +1102,36 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
         return Ok(());
     }
     let zones = world::zones(bridge)?;
-    let zone = zones.get(zone_id)
+    let zone = zones
+        .get(zone_id)
         .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
     let map = zone_map(bridge, zone_id)?;
     let current = matrix(bridge, zone.matrix)?;
-    let matrix_shared = zones.iter().any(|other| other.id != zone_id && other.matrix == zone.matrix);
+    let matrix_shared = zones
+        .iter()
+        .any(|other| other.id != zone_id && other.matrix == zone.matrix);
     let detached_matrix = if matrix_shared {
         let new_matrix = next_archive_member(bridge, MATRICES)?;
         if new_matrix >= 255 {
             return Err(Error::BadPath(
-                "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
+                "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
             ));
         }
         Some(new_matrix)
     } else {
         None
     };
-    let mut matrix_bytes = bridge.member(Member { arc: MATRICES, index: zone.matrix as usize })?;
-    let needed = 8usize.checked_add(current.width.saturating_mul(current.height).saturating_mul(4))
+    let mut matrix_bytes = bridge.member(Member {
+        arc: MATRICES,
+        index: zone.matrix as usize,
+    })?;
+    let needed = 8usize
+        .checked_add(
+            current
+                .width
+                .saturating_mul(current.height)
+                .saturating_mul(4),
+        )
         .ok_or_else(|| Error::Format("map matrix size overflows".into()))?;
     if matrix_bytes.len() < needed {
         return Err(Error::Format("map matrix chunk table is truncated".into()));
@@ -1052,33 +1160,46 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
         }
         let source_id = current.chunks.get(cell).copied().unwrap_or(u32::MAX);
         if source_id == u32::MAX {
-            return Err(Error::BadPath("there is no ground chunk at this tile".into()));
+            return Err(Error::BadPath(
+                "there is no ground chunk at this tile".into(),
+            ));
         }
-        if !changed.contains_key(&cell) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = changed.entry(cell) {
             if next_chunk >= u32::MAX as usize {
-                return Err(Error::BadPath("no free ground chunk member index remains".into()));
+                return Err(Error::BadPath(
+                    "no free ground chunk member index remains".into(),
+                ));
             }
-            let bytes = bridge.member(Member { arc: CHUNKS, index: source_id as usize })?;
+            let bytes = bridge.member(Member {
+                arc: CHUNKS,
+                index: source_id as usize,
+            })?;
             let (_, gw, gh) = chunk_grid(&bytes)
                 .ok_or_else(|| Error::Format("map chunk has no editable ground grid".into()))?;
             if (mx % CHUNK_TILES) >= gw as usize || (mz % CHUNK_TILES) >= gh as usize {
-                return Err(Error::BadPath("tile falls outside the ground grid in its chunk".into()));
+                return Err(Error::BadPath(
+                    "tile falls outside the ground grid in its chunk".into(),
+                ));
             }
-            changed.insert(cell, (next_chunk, bytes));
+            entry.insert((next_chunk, bytes));
             next_chunk += 1;
-            let ptr = matrix_bytes.get_mut(8 + cell * 4..12 + cell * 4)
+            let ptr = matrix_bytes
+                .get_mut(8 + cell * 4..12 + cell * 4)
                 .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
             let new_chunk_id = (next_chunk - 1) as u32;
             ptr.copy_from_slice(&new_chunk_id.to_le_bytes());
         }
-        let (_, bytes) = changed.get_mut(&cell)
+        let (_, bytes) = changed
+            .get_mut(&cell)
             .ok_or_else(|| Error::Format("changed map chunk was not staged".into()))?;
         let (first, gw, gh) = chunk_grid(bytes)
             .ok_or_else(|| Error::Format("map chunk has no editable ground grid".into()))?;
         let local_x = mx % CHUNK_TILES;
         let local_z = mz % CHUNK_TILES;
         if local_x >= gw as usize || local_z >= gh as usize {
-            return Err(Error::BadPath("tile falls outside the ground grid in its chunk".into()));
+            return Err(Error::BadPath(
+                "tile falls outside the ground grid in its chunk".into(),
+            ));
         }
         let at = first + (local_z * gw as usize + local_x) * TILE_RECORD + 4;
         let old = rd32(bytes, at)
@@ -1094,14 +1215,20 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
     if let Some(new_matrix) = detached_matrix {
         crate::catalog::write_member(
             bridge,
-            Member { arc: MATRICES, index: new_matrix },
+            Member {
+                arc: MATRICES,
+                index: new_matrix,
+            },
             &matrix_bytes,
         )?;
         set_zone_matrix(bridge, zone_id, new_matrix as u16)?;
     } else {
         crate::catalog::write_member(
             bridge,
-            Member { arc: MATRICES, index: zone.matrix as usize },
+            Member {
+                arc: MATRICES,
+                index: zone.matrix as usize,
+            },
             &matrix_bytes,
         )?;
     }
@@ -1437,7 +1564,6 @@ pub fn diff_events(base: &[u8], current: &[u8]) -> Vec<(String, String, String)>
     out
 }
 
-
 #[cfg(test)]
 mod ground_stamp_tests {
     use super::*;
@@ -1479,7 +1605,11 @@ mod ground_stamp_tests {
             max: [64.0, 16.0, 16.0],
         };
         assert!(!prop_footprint_fits(&prop, &footprint, 32.0, 32.0));
-        let safe = crate::props::Prop { x: 10.0, z: 10.0, ..prop };
+        let safe = crate::props::Prop {
+            x: 10.0,
+            z: 10.0,
+            ..prop
+        };
         assert!(prop_footprint_fits(&safe, &footprint, 32.0, 32.0));
     }
 
@@ -1527,7 +1657,9 @@ mod ground_stamp_tests {
 
     #[test]
     fn ground_stamp_rejects_truncated_object_sections() {
-        let broken = [b'W', b'B', 3, 0, 12, 0, 0, 0, 16, 0, 0, 0, 20, 0, 0, 0, 19, 0, 0, 0];
+        let broken = [
+            b'W', b'B', 3, 0, 12, 0, 0, 0, 16, 0, 0, 0, 20, 0, 0, 0, 19, 0, 0, 0,
+        ];
         assert!(chunk_object_span(&broken).is_err());
     }
 }

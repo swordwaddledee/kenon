@@ -289,8 +289,12 @@ impl<'a> Tex0<'a> {
         // one with the fewest out-of-range pixels and then the closest fit.
         let mut best: Option<(usize, usize, Rgba)> = None;
         for palette in &self.palettes {
-            let Some(bytes) = palette_extent(self, palette, need) else { continue };
-            let Some(image) = decode(t, texel, bytes) else { continue };
+            let Some(bytes) = palette_extent(self, palette, need) else {
+                continue;
+            };
+            let Some(image) = decode(t, texel, bytes) else {
+                continue;
+            };
             let invalid = invalid_palette_pixels(&image);
             let fit = t.format.colors().abs_diff(bytes.len() / 2);
             if best.as_ref().is_none_or(|(old_invalid, old_fit, _)| {
@@ -303,7 +307,6 @@ impl<'a> Tex0<'a> {
     }
 }
 
-
 /// Strictly locate the one TEX0 block in a Black/White BTX0 texture bank.
 fn btx0_tex0(data: &[u8]) -> Result<&[u8], String> {
     if data.get(..4) != Some(b"BTX0") {
@@ -313,8 +316,10 @@ fn btx0_tex0(data: &[u8]) -> Result<&[u8], String> {
         return Err("unsupported BTX0 byte order".into());
     }
     let file_size = rd32(data, 8).ok_or("BTX0 header is truncated")? as usize;
-    if file_size > data.len() || file_size < 20
-        || rd16(data, 0x0C) != Some(0x10) || rd16(data, 0x0E) != Some(1)
+    if file_size > data.len()
+        || file_size < 20
+        || rd16(data, 0x0C) != Some(0x10)
+        || rd16(data, 0x0E) != Some(1)
     {
         return Err("BTX0 must contain one complete TEX0 block".into());
     }
@@ -322,12 +327,18 @@ fn btx0_tex0(data: &[u8]) -> Result<&[u8], String> {
     if offset < 20 || offset >= file_size {
         return Err("BTX0 TEX0 offset is outside the block area".into());
     }
-    let block = data.get(offset..file_size).ok_or("BTX0 TEX0 offset is invalid")?;
+    let block = data
+        .get(offset..file_size)
+        .ok_or("BTX0 TEX0 offset is invalid")?;
     if block.get(..4) != Some(b"TEX0") {
         return Err("BTX0 does not point to a TEX0 block".into());
     }
     let declared_size = rd32(block, 4).ok_or("TEX0 size is missing")? as usize;
-    let size = if declared_size == 0 { block.len() } else { declared_size };
+    let size = if declared_size == 0 {
+        block.len()
+    } else {
+        declared_size
+    };
     if size < 0x3C || size > block.len() {
         return Err("TEX0 block is truncated".into());
     }
@@ -348,14 +359,22 @@ fn texture_bytes<'a>(tex: &'a Tex0<'a>, info: &TextureInfo) -> Option<&'a [u8]> 
     tex.texel.get(info.offset..info.offset.checked_add(size)?)
 }
 
-fn palette_extent<'a>(tex: &'a Tex0<'a>, palette: &'a PaletteInfo, need: usize) -> Option<&'a [u8]> {
+fn palette_extent<'a>(
+    tex: &'a Tex0<'a>,
+    palette: &'a PaletteInfo,
+    need: usize,
+) -> Option<&'a [u8]> {
     let start = palette.offset;
     let end = start.checked_add(need)?.min(tex.pal.len());
     (start < tex.pal.len()).then(|| &tex.pal[start..end])
 }
 
 fn invalid_palette_pixels(image: &Rgba) -> usize {
-    image.pixels.chunks_exact(4)
+    image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|pixel| pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 255 && pixel[3] == 255)
         .count()
 }
@@ -388,8 +407,12 @@ fn palette_for_texture<'a>(
     // length closest to the format's full index range. First ROM entry wins ties.
     let mut best: Option<(&PaletteInfo, Vec<u8>, usize, usize)> = None;
     for palette in &tex.palettes {
-        let Some(available) = palette_extent(tex, palette, need) else { continue };
-        let Some(image) = decode(info, texel, available) else { continue };
+        let Some(available) = palette_extent(tex, palette, need) else {
+            continue;
+        };
+        let Some(image) = decode(info, texel, available) else {
+            continue;
+        };
         let invalid = invalid_palette_pixels(&image);
         let fit = info.format.colors().abs_diff(available.len() / 2);
         if best.as_ref().is_none_or(|(_, _, old_invalid, old_fit)| {
@@ -436,11 +459,18 @@ pub fn validate_btx0_dependencies(
         pairs_by_texture.entry(texture).or_default().push(palette);
     }
     for name in required_textures {
-        let index = tex.textures.iter().position(|info| info.name == *name)
-            .ok_or_else(|| format!("source texture bank does not contain required texture {name}"))?;
+        let index = tex
+            .textures
+            .iter()
+            .position(|info| info.name == *name)
+            .ok_or_else(|| {
+                format!("source texture bank does not contain required texture {name}")
+            })?;
         let info = &tex.textures[index];
         if info.format == Format::Compressed {
-            return Err(format!("{name}: 4x4-compressed textures cannot yet be imported safely"));
+            return Err(format!(
+                "{name}: 4x4-compressed textures cannot yet be imported safely"
+            ));
         }
         if info.format == Format::None {
             return Err(format!("{name}: unsupported texture format"));
@@ -456,8 +486,11 @@ pub fn validate_btx0_dependencies(
                     .ok_or_else(|| format!("{name}: required material palette {palette} is missing, truncated, or has invalid colour indices"))?;
             }
         } else {
-            palette_for_texture(&tex, info, texel)
-                .ok_or_else(|| format!("{name}: source palette is missing, truncated, or has invalid colour indices"))?;
+            palette_for_texture(&tex, info, texel).ok_or_else(|| {
+                format!(
+                    "{name}: source palette is missing, truncated, or has invalid colour indices"
+                )
+            })?;
         }
     }
     Ok(())
@@ -505,16 +538,10 @@ fn name_bit(name: &[u8; 16], bit: usize) -> bool {
     (name[bit / 8] >> (bit & 7)) & 1 != 0
 }
 
-fn patricia_find_parent(
-    nodes: &[PatriciaNode],
-    name: &[u8; 16],
-    min_bit: i16,
-) -> (usize, usize) {
+fn patricia_find_parent(nodes: &[PatriciaNode], name: &[u8; 16], min_bit: i16) -> (usize, usize) {
     let mut parent = 0usize;
     let mut child = nodes[0].left;
-    while nodes[parent].ref_bit > nodes[child].ref_bit
-        && nodes[child].ref_bit > min_bit
-    {
+    while nodes[parent].ref_bit > nodes[child].ref_bit && nodes[child].ref_bit > min_bit {
         parent = child;
         child = if name_bit(name, nodes[parent].ref_bit as usize) {
             nodes[parent].right
@@ -532,14 +559,21 @@ fn patricia_nodes(names: &[String]) -> Result<Vec<u8>, String> {
     let mut nodes = vec![PatriciaNode {
         // Match Nitro's Patricia generator: root is a self-linked sentinel
         // with entry index 0; traversal never treats it as a named resource.
-        name: [0; 16], ref_bit: 127, left: 0, right: 0, entry: 0,
+        name: [0; 16],
+        ref_bit: 127,
+        left: 0,
+        right: 0,
+        entry: 0,
     }];
     let mut order: Vec<usize> = (0..names.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(names[i].len()));
     for entry in order {
         let raw = names[entry].as_bytes();
         if raw.is_empty() || raw.len() > 16 || !raw.is_ascii() {
-            return Err(format!("resource name {:?} is not valid G3D ASCII", names[entry]));
+            return Err(format!(
+                "resource name {:?} is not valid G3D ASCII",
+                names[entry]
+            ));
         }
         if names[..entry].iter().any(|name| name == &names[entry]) {
             return Err(format!("duplicate G3D resource name {:?}", names[entry]));
@@ -548,7 +582,8 @@ fn patricia_nodes(names: &[String]) -> Result<Vec<u8>, String> {
         name[..raw.len()].copy_from_slice(raw);
         let (leaf, _) = patricia_find_parent(&nodes, &name, -1);
         let mut bit = 127i16;
-        while bit >= 0 && name_bit(&nodes[leaf].name, bit as usize) == name_bit(&name, bit as usize) {
+        while bit >= 0 && name_bit(&nodes[leaf].name, bit as usize) == name_bit(&name, bit as usize)
+        {
             bit -= 1;
         }
         if bit < 0 {
@@ -558,7 +593,8 @@ fn patricia_nodes(names: &[String]) -> Result<Vec<u8>, String> {
         let index = nodes.len();
         let set = name_bit(&name, bit as usize);
         nodes.push(PatriciaNode {
-            name, ref_bit: bit,
+            name,
+            ref_bit: bit,
             left: if set { leaf } else { index },
             right: if set { index } else { leaf },
             entry,
@@ -582,16 +618,23 @@ fn patricia_nodes(names: &[String]) -> Result<Vec<u8>, String> {
 }
 
 fn build_dict(records: &[Vec<u8>], names: &[String], entry_size: usize) -> Result<Vec<u8>, String> {
-    if records.len() != names.len() || records.len() > 255
+    if records.len() != names.len()
+        || records.len() > 255
         || records.iter().any(|record| record.len() != entry_size)
     {
         return Err("G3D resource dictionary has inconsistent records".into());
     }
     let nodes = patricia_nodes(names)?;
-    let names_offset = 4usize.checked_add(records.len().checked_mul(entry_size)
-        .ok_or("G3D dictionary size overflow")?)
+    let names_offset = 4usize
+        .checked_add(
+            records
+                .len()
+                .checked_mul(entry_size)
+                .ok_or("G3D dictionary size overflow")?,
+        )
         .ok_or("G3D dictionary size overflow")?;
-    let size = 8usize.checked_add(nodes.len())
+    let size = 8usize
+        .checked_add(nodes.len())
         .and_then(|v| v.checked_add(names_offset))
         .and_then(|v| v.checked_add(records.len() * 16))
         .ok_or("G3D dictionary size overflow")?;
@@ -647,23 +690,42 @@ pub fn merge_btx0_with_palettes(
     let source_block = btx0_tex0(source)?;
     let destination_tex = Tex0::parse(destination_block)
         .ok_or("destination TEX0 dictionaries or offsets are invalid")?;
-    let source_tex = Tex0::parse(source_block)
-        .ok_or("source TEX0 dictionaries or offsets are invalid")?;
+    let source_tex =
+        Tex0::parse(source_block).ok_or("source TEX0 dictionaries or offsets are invalid")?;
 
-    let mut texture_records: Vec<TextureRecord> = destination_tex.textures.iter()
-        .map(|info| TextureRecord { name: info.name.clone(), bytes: info.record }).collect();
-    let mut palette_records: Vec<PaletteRecord> = destination_tex.palettes.iter()
-        .map(|info| PaletteRecord { name: info.name.clone(), bytes: info.record }).collect();
+    let mut texture_records: Vec<TextureRecord> = destination_tex
+        .textures
+        .iter()
+        .map(|info| TextureRecord {
+            name: info.name.clone(),
+            bytes: info.record,
+        })
+        .collect();
+    let mut palette_records: Vec<PaletteRecord> = destination_tex
+        .palettes
+        .iter()
+        .map(|info| PaletteRecord {
+            name: info.name.clone(),
+            bytes: info.record,
+        })
+        .collect();
     let mut texel_data = destination_tex.texel.to_vec();
     let mut palette_data = destination_tex.pal.to_vec();
     let mut changed = false;
 
     for name in required_names {
-        let source_index = source_tex.textures.iter().position(|info| info.name == name)
-            .ok_or_else(|| format!("source texture bank does not contain required texture {name}"))?;
+        let source_index = source_tex
+            .textures
+            .iter()
+            .position(|info| info.name == name)
+            .ok_or_else(|| {
+                format!("source texture bank does not contain required texture {name}")
+            })?;
         let source_info = &source_tex.textures[source_index];
         if source_info.format == Format::Compressed {
-            return Err(format!("{name}: 4x4-compressed textures cannot yet be imported safely"));
+            return Err(format!(
+                "{name}: 4x4-compressed textures cannot yet be imported safely"
+            ));
         }
         if source_info.format == Format::None {
             return Err(format!("{name}: unsupported texture format"));
@@ -671,7 +733,11 @@ pub fn merge_btx0_with_palettes(
         let source_pixels = texture_bytes(&source_tex, source_info)
             .ok_or_else(|| format!("{name}: source texel data is truncated"))?;
 
-        if let Some(destination_index) = destination_tex.textures.iter().position(|info| info.name == name) {
+        if let Some(destination_index) = destination_tex
+            .textures
+            .iter()
+            .position(|info| info.name == name)
+        {
             let existing_info = &destination_tex.textures[destination_index];
             let existing_pixels = texture_bytes(&destination_tex, existing_info)
                 .ok_or_else(|| format!("{name}: destination texel data is truncated"))?;
@@ -681,21 +747,27 @@ pub fn merge_btx0_with_palettes(
                 && source_info.color0 == existing_info.color0
                 && source_info.record[2..] == existing_info.record[2..]
                 && source_pixels == existing_pixels;
-            let has_explicit_palette = palette_pairs.iter()
-                .any(|(texture, _)| texture == &name);
+            let has_explicit_palette = palette_pairs.iter().any(|(texture, _)| texture == &name);
             let pixels_match = if has_explicit_palette {
                 true // The paired palette is checked and merged independently below.
             } else {
-                let source_image = source_tex.decode(source_index)
+                let source_image = source_tex
+                    .decode(source_index)
                     .ok_or_else(|| format!("{name}: source texture cannot be decoded"))?;
-                let target_image = destination_tex.decode(destination_index)
+                let target_image = destination_tex
+                    .decode(destination_index)
                     .ok_or_else(|| format!("{name}: destination texture cannot be decoded"))?;
                 texture_images_equal(
-                    &source_image, &target_image, source_info.width, source_info.height
+                    &source_image,
+                    &target_image,
+                    source_info.width,
+                    source_info.height,
                 )
             };
             if !same_record || !pixels_match {
-                return Err(format!("texture name conflict for {name}: destination data differs"));
+                return Err(format!(
+                    "texture name conflict for {name}: destination data differs"
+                ));
             }
             continue;
         }
@@ -703,11 +775,18 @@ pub fn merge_btx0_with_palettes(
         if source_info.format != Format::Direct
             && !palette_pairs.iter().any(|(texture, _)| texture == &name)
         {
-            let (source_palette, palette_bytes) = palette_for_texture(
-                &source_tex, source_info, source_pixels
-            ).ok_or_else(|| format!("{name}: source palette is missing or cannot resolve the texture's indices"))?;
+            let (source_palette, palette_bytes) =
+                palette_for_texture(&source_tex, source_info, source_pixels).ok_or_else(|| {
+                    format!(
+                        "{name}: source palette is missing or cannot resolve the texture's indices"
+                    )
+                })?;
             let alias_name = format!("{}_pl", name);
-            if let Some(existing) = destination_tex.palettes.iter().find(|p| p.name == alias_name) {
+            if let Some(existing) = destination_tex
+                .palettes
+                .iter()
+                .find(|p| p.name == alias_name)
+            {
                 let offset = existing.offset;
                 if existing.record[2..] != source_palette.record[2..]
                     || !palette_data_matches(&palette_data, offset, &palette_bytes)
@@ -722,8 +801,10 @@ pub fn merge_btx0_with_palettes(
                 record[..2].copy_from_slice(&offset.to_le_bytes());
                 palette_data.extend_from_slice(&palette_bytes);
                 align_eight(&mut palette_data);
-                palette_records.push(PaletteRecord { name: alias_name, bytes: record });
-                changed = true;
+                palette_records.push(PaletteRecord {
+                    name: alias_name,
+                    bytes: record,
+                });
             }
         }
 
@@ -734,7 +815,10 @@ pub fn merge_btx0_with_palettes(
         record[..2].copy_from_slice(&offset.to_le_bytes());
         texel_data.extend_from_slice(source_pixels);
         align_eight(&mut texel_data);
-        texture_records.push(TextureRecord { name, bytes: record });
+        texture_records.push(TextureRecord {
+            name,
+            bytes: record,
+        });
         changed = true;
     }
 
@@ -742,23 +826,35 @@ pub fn merge_btx0_with_palettes(
     exact_pairs.sort();
     exact_pairs.dedup();
     for (texture_name, palette_name) in exact_pairs {
-        let source_index = source_tex.textures.iter().position(|info| info.name == texture_name)
-            .ok_or_else(|| format!("source texture bank does not contain required texture {texture_name}"))?;
+        let source_index = source_tex
+            .textures
+            .iter()
+            .position(|info| info.name == texture_name)
+            .ok_or_else(|| {
+                format!("source texture bank does not contain required texture {texture_name}")
+            })?;
         let source_info = &source_tex.textures[source_index];
         if source_info.format == Format::Direct {
             continue;
         }
         let source_pixels = texture_bytes(&source_tex, source_info)
             .ok_or_else(|| format!("{texture_name}: source texel data is truncated"))?;
-        let (source_palette, palette_bytes) = palette_for_named_texture(
-            &source_tex, source_info, source_pixels, &palette_name
-        ).ok_or_else(|| format!("{texture_name}: material palette {palette_name} is missing or invalid"))?;
-        if let Some(existing) = palette_records.iter().find(|record| record.name == palette_name) {
+        let (source_palette, palette_bytes) =
+            palette_for_named_texture(&source_tex, source_info, source_pixels, &palette_name)
+                .ok_or_else(|| {
+                    format!("{texture_name}: material palette {palette_name} is missing or invalid")
+                })?;
+        if let Some(existing) = palette_records
+            .iter()
+            .find(|record| record.name == palette_name)
+        {
             let offset = u16::from_le_bytes([existing.bytes[0], existing.bytes[1]]) as usize * 8;
             if existing.bytes[2..] != source_palette.record[2..]
                 || !palette_data_matches(&palette_data, offset, &palette_bytes)
             {
-                return Err(format!("palette name conflict for {palette_name}: destination colours or flags differ"));
+                return Err(format!(
+                    "palette name conflict for {palette_name}: destination colours or flags differ"
+                ));
             }
         } else {
             align_eight(&mut palette_data);
@@ -768,7 +864,10 @@ pub fn merge_btx0_with_palettes(
             record[..2].copy_from_slice(&offset.to_le_bytes());
             palette_data.extend_from_slice(&palette_bytes);
             align_eight(&mut palette_data);
-            palette_records.push(PaletteRecord { name: palette_name, bytes: record });
+            palette_records.push(PaletteRecord {
+                name: palette_name,
+                bytes: record,
+            });
             changed = true;
         }
     }
@@ -779,13 +878,20 @@ pub fn merge_btx0_with_palettes(
     let texture_names: Vec<String> = texture_records.iter().map(|r| r.name.clone()).collect();
     let texture_data: Vec<Vec<u8>> = texture_records.iter().map(|r| r.bytes.to_vec()).collect();
     let palette_names: Vec<String> = palette_records.iter().map(|r| r.name.clone()).collect();
-    let palette_data_records: Vec<Vec<u8>> = palette_records.iter().map(|r| r.bytes.to_vec()).collect();
+    let palette_data_records: Vec<Vec<u8>> =
+        palette_records.iter().map(|r| r.bytes.to_vec()).collect();
     let texture_dict = build_dict(&texture_data, &texture_names, 8)?;
     let palette_dict = build_dict(&palette_data_records, &palette_names, 4)?;
-    let texel_offset = 0x3Cusize.checked_add(texture_dict.len())
-        .and_then(|v| v.checked_add(palette_dict.len())).ok_or("TEX0 offset overflow")?;
-    let palette_offset = texel_offset.checked_add(texel_data.len()).ok_or("TEX0 size overflow")?;
-    let block_size = palette_offset.checked_add(palette_data.len()).ok_or("TEX0 size overflow")?;
+    let texel_offset = 0x3Cusize
+        .checked_add(texture_dict.len())
+        .and_then(|v| v.checked_add(palette_dict.len()))
+        .ok_or("TEX0 offset overflow")?;
+    let palette_offset = texel_offset
+        .checked_add(texel_data.len())
+        .ok_or("TEX0 size overflow")?;
+    let block_size = palette_offset
+        .checked_add(palette_data.len())
+        .ok_or("TEX0 size overflow")?;
     if block_size > u32::MAX as usize {
         return Err("merged TEX0 exceeds its 32-bit size field".into());
     }
@@ -800,7 +906,9 @@ pub fn merge_btx0_with_palettes(
     block.extend_from_slice(&texel_data);
     block.extend_from_slice(&palette_data);
 
-    let file_size = 20usize.checked_add(block.len()).ok_or("BTX0 size overflow")?;
+    let file_size = 20usize
+        .checked_add(block.len())
+        .ok_or("BTX0 size overflow")?;
     if file_size > u32::MAX as usize {
         return Err("merged BTX0 exceeds its 32-bit size field".into());
     }
@@ -966,7 +1074,6 @@ mod tests {
         file
     }
 
-
     fn sample_named_with_palette(name: &str, palette_name: &str, colors: [u16; 4]) -> Vec<u8> {
         let mut file = sample();
         let block = 20usize;
@@ -978,7 +1085,8 @@ mod tests {
         file[texture_name_at..texture_name_at + 16].fill(0);
         file[texture_name_at..texture_name_at + name.len()].copy_from_slice(name.as_bytes());
         file[palette_name_at..palette_name_at + 16].fill(0);
-        file[palette_name_at..palette_name_at + palette_name.len()].copy_from_slice(palette_name.as_bytes());
+        file[palette_name_at..palette_name_at + palette_name.len()]
+            .copy_from_slice(palette_name.as_bytes());
         let palette_offset = rd32(&file, block + 0x24).unwrap() as usize;
         for (i, color) in colors.iter().enumerate() {
             let at = block + palette_offset + i * 2;
@@ -1009,7 +1117,12 @@ mod tests {
                 break;
             }
             parent = child;
-            child = raw[parent * 4 + if name_bit(&name, parent_bit as usize) { 2 } else { 1 }] as usize;
+            child = raw[parent * 4
+                + if name_bit(&name, parent_bit as usize) {
+                    2
+                } else {
+                    1
+                }] as usize;
         }
         let entry = raw[child * 4 + 3] as usize;
         (entry < names.len() && names[entry] == query).then_some(entry)
@@ -1022,51 +1135,80 @@ mod tests {
         let before = Tex0::parse(find_tex0(&original)[0]).unwrap();
         let before_image = before.decode(0).unwrap();
 
-        let merged = merge_btx0(&original, &source, &["u".to_string()]).unwrap().unwrap();
+        let merged = merge_btx0(&original, &source, &["u".to_string()])
+            .unwrap()
+            .unwrap();
         let after = Tex0::parse(find_tex0(&merged)[0]).unwrap();
-        assert_eq!(after.textures.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["t", "u"]);
-        assert_eq!(after.palettes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["t_pl", "u_pl"]);
+        assert_eq!(
+            after
+                .textures
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t", "u"]
+        );
+        assert_eq!(
+            after
+                .palettes
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t_pl", "u_pl"]
+        );
         assert_eq!(after.decode(0).unwrap().get(1, 0), before_image.get(1, 0));
-        let expected = Tex0::parse(find_tex0(&source)[0]).unwrap().decode(0).unwrap();
+        let expected = Tex0::parse(find_tex0(&source)[0])
+            .unwrap()
+            .decode(0)
+            .unwrap();
         let actual = after.decode(1).unwrap();
         assert_eq!(actual.get(1, 0), expected.get(1, 0));
         assert_eq!(actual.get(2, 0), expected.get(2, 0));
-        assert!(merge_btx0(&merged, &source, &["u".to_string()]).unwrap().is_none());
+        assert!(merge_btx0(&merged, &source, &["u".to_string()])
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn merges_exact_material_palette_pair_without_renaming_it() {
         let destination = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
-        let source = sample_named_with_palette(
-            "u", "shared_pal", [0, 0x7C00, 0x03E0, 0x001F],
-        );
+        let source = sample_named_with_palette("u", "shared_pal", [0, 0x7C00, 0x03E0, 0x001F]);
         let pairs = vec![("u".to_string(), "shared_pal".to_string())];
         validate_btx0_dependencies(&source, &["u".to_string()], &pairs).unwrap();
-        let merged = merge_btx0_with_palettes(
-            &destination, &source, &["u".to_string()], &pairs,
-        ).unwrap().unwrap();
+        let merged = merge_btx0_with_palettes(&destination, &source, &["u".to_string()], &pairs)
+            .unwrap()
+            .unwrap();
         let source_tex = Tex0::parse(find_tex0(&source)[0]).unwrap();
         let merged_tex = Tex0::parse(find_tex0(&merged)[0]).unwrap();
-        assert!(merged_tex.palettes.iter().any(|palette| palette.name == "shared_pal"));
-        let expected = source_tex.decode_with_palette(0, Some("shared_pal")).unwrap();
-        let actual = merged_tex.decode_with_palette(1, Some("shared_pal")).unwrap();
+        assert!(merged_tex
+            .palettes
+            .iter()
+            .any(|palette| palette.name == "shared_pal"));
+        let expected = source_tex
+            .decode_with_palette(0, Some("shared_pal"))
+            .unwrap();
+        let actual = merged_tex
+            .decode_with_palette(1, Some("shared_pal"))
+            .unwrap();
         assert_eq!(actual.get(1, 0), expected.get(1, 0));
         assert_eq!(actual.get(2, 0), expected.get(2, 0));
-        assert!(merged_tex.decode_with_palette(1, Some("missing_palette")).is_none());
+        assert!(merged_tex
+            .decode_with_palette(1, Some("missing_palette"))
+            .is_none());
     }
 
     #[test]
     fn imports_a_fallback_palette_as_a_canonical_texture_palette() {
         let destination = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
-        let source = sample_named_with_palette(
-            "u",
-            "shared_pal",
-            [0, 0x7C00, 0x03E0, 0x001F],
-        );
-        let merged = merge_btx0(&destination, &source, &["u".to_string()]).unwrap().unwrap();
+        let source = sample_named_with_palette("u", "shared_pal", [0, 0x7C00, 0x03E0, 0x001F]);
+        let merged = merge_btx0(&destination, &source, &["u".to_string()])
+            .unwrap()
+            .unwrap();
         let parsed = Tex0::parse(find_tex0(&merged)[0]).unwrap();
         assert!(parsed.palettes.iter().any(|p| p.name == "u_pl"));
-        let source_image = Tex0::parse(find_tex0(&source)[0]).unwrap().decode(0).unwrap();
+        let source_image = Tex0::parse(find_tex0(&source)[0])
+            .unwrap()
+            .decode(0)
+            .unwrap();
         let merged_image = parsed.decode(1).unwrap();
         assert_eq!(merged_image.get(1, 0), source_image.get(1, 0));
         assert_eq!(merged_image.get(2, 0), source_image.get(2, 0));
@@ -1074,16 +1216,12 @@ mod tests {
 
     #[test]
     fn refuses_a_same_name_explicit_palette_with_different_colours() {
-        let destination = sample_named_with_palette(
-            "u", "shared_pal", [0, 0x001F, 0x03E0, 0x7C00],
-        );
-        let source = sample_named_with_palette(
-            "u", "shared_pal", [0, 0x7C00, 0x03E0, 0x001F],
-        );
+        let destination = sample_named_with_palette("u", "shared_pal", [0, 0x001F, 0x03E0, 0x7C00]);
+        let source = sample_named_with_palette("u", "shared_pal", [0, 0x7C00, 0x03E0, 0x001F]);
         let pairs = vec![("u".to_string(), "shared_pal".to_string())];
-        assert!(merge_btx0_with_palettes(
-            &destination, &source, &["u".to_string()], &pairs
-        ).is_err());
+        assert!(
+            merge_btx0_with_palettes(&destination, &source, &["u".to_string()], &pairs).is_err()
+        );
     }
 
     #[test]
@@ -1144,7 +1282,11 @@ mod tests {
         ];
         let raw = patricia_nodes(&names).unwrap();
         for (index, name) in names.iter().enumerate() {
-            assert_eq!(patricia_entry(&names, &raw, name), Some(index), "lookup {name}");
+            assert_eq!(
+                patricia_entry(&names, &raw, name),
+                Some(index),
+                "lookup {name}"
+            );
         }
         assert_eq!(patricia_entry(&names, &raw, "missing"), None);
     }

@@ -258,19 +258,22 @@ impl Bridge {
         if let Some(bytes) = self.project.as_ref().and_then(|project| project.file(path)) {
             return Ok(bytes);
         }
-        self.source.read(path).map_err(|error| Error::Missing(format!("{path}: {error}")))
+        self.source
+            .read(path)
+            .map_err(|error| Error::Missing(format!("{path}: {error}")))
     }
 
     /// Writes a whole NitroFS file override into the open project and drops cached listings.
     pub fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        let project = self.project.as_ref()
-            .ok_or_else(|| Error::BadPath("no project is open: changes need a mod to go in".into()))?;
-        project.write_file(path, bytes)
+        let project = self.project.as_ref().ok_or_else(|| {
+            Error::BadPath("no project is open: changes need a mod to go in".into())
+        })?;
+        project
+            .write_file(path, bytes)
             .map_err(|error| Error::Missing(format!("{path}: {error}")))?;
         self.invalidate();
         Ok(())
     }
-
 
     /// Reads through a project: its overrides win over the game's files.
     pub fn with_project(mut self, project: Option<Arc<Project>>) -> Self {

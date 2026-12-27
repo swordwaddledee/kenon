@@ -455,7 +455,9 @@ fn add_model(
 ) {
     for draw in &model.draws {
         let mat = &model.materials[draw.material];
-        let tex = mat.texture.as_deref()
+        let tex = mat
+            .texture
+            .as_deref()
             .and_then(|name| textures.get_with_palette(name, mat.palette.as_deref()));
         let translucent = mat.alpha < 31 || tex.as_ref().is_some_and(|t| t.partial);
         if mat.alpha == 0 {
@@ -2539,26 +2541,43 @@ struct PropScene {
 /// The model `model` (an id from `props::prop_models`) of the zone's area,
 /// as untransformed world polygons lit like day.
 fn prop_scene(bridge: &Bridge, zone: usize, model: u16) -> Result<PropScene, Error> {
-    let headers = bridge.member(Member { arc: ZONE_HEADERS, index: 0 })?;
-    let area = rd16(&headers, zone * 48 + 2)
-        .ok_or_else(|| Error::Missing(format!("zone {zone}")))?;
+    let headers = bridge.member(Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    })?;
+    let area =
+        rd16(&headers, zone * 48 + 2).ok_or_else(|| Error::Missing(format!("zone {zone}")))?;
     prop_scene_area(bridge, area, model)
 }
 
 /// The same renderer for an asset-library model identified by its source
 /// area, before it has been imported into the destination map's set.
 fn prop_scene_area(bridge: &Bridge, area: u16, model: u16) -> Result<PropScene, Error> {
-    let area_file = bridge.source().read("a/0/1/3")
+    let area_file = bridge
+        .source()
+        .read("a/0/1/3")
         .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
-    let rec = area_file.get(area as usize * 10..area as usize * 10 + 10)
+    let rec = area_file
+        .get(area as usize * 10..area as usize * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {area}")))?;
     let mut buildings = load_buildings(bridge, area, rec[6] != 0)
         .ok_or_else(|| Error::Missing(format!("models of area {area}")))?;
-    let m = buildings.models.get(&model).cloned()
+    let m = buildings
+        .models
+        .get(&model)
+        .cloned()
         .ok_or_else(|| Error::Missing(format!("model {model} in area {area}")))?;
     let lights = load_lights(bridge, rec[7], 0, DAY_HOUR);
     let mut polys = Vec::new();
-    add_model(&mut polys, &m, &mut buildings.textures, &Affine::IDENTITY, Some(&lights), false, None);
+    add_model(
+        &mut polys,
+        &m,
+        &mut buildings.textures,
+        &Affine::IDENTITY,
+        Some(&lights),
+        false,
+        None,
+    );
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for solid in [true, false] {
         for p in polys.iter().filter(|p| p.billboard.is_none() == solid) {
@@ -2569,10 +2588,19 @@ fn prop_scene_area(bridge: &Bridge, area: u16, model: u16) -> Result<PropScene, 
                 }
             }
         }
-        if lo[0] <= hi[0] { break; }
+        if lo[0] <= hi[0] {
+            break;
+        }
     }
-    if lo[0] > hi[0] { (lo, hi) = ([0.0; 3], [0.0; 3]); }
-    Ok(PropScene { polys, lights, lo, hi })
+    if lo[0] > hi[0] {
+        (lo, hi) = ([0.0; 3], [0.0; 3]);
+    }
+    Ok(PropScene {
+        polys,
+        lights,
+        lo,
+        hi,
+    })
 }
 
 /// How big a prop model stands on the map.

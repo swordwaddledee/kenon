@@ -370,8 +370,15 @@ impl Project {
         use std::path::Component;
 
         let relative = Path::new(path);
-        if path.is_empty() || relative.components().any(|part| !matches!(part, Component::Normal(_))) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a safe relative NitroFS path"));
+        if path.is_empty()
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a safe relative NitroFS path",
+            ));
         }
         let destination = self.root.join(relative);
         if let Some(parent) = destination.parent() {

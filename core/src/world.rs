@@ -135,9 +135,14 @@ pub fn zones(bridge: &Bridge) -> Result<Arc<Vec<Zone>>, Error> {
 /// Assigns a place-name bank entry to one zone, preserving the other header bits.
 pub fn set_place_name(bridge: &Bridge, zone_id: usize, place_id: u16) -> Result<(), Error> {
     if place_id > 0x03FF {
-        return Err(Error::BadPath("place-name IDs must fit in 10 bits (0..1023)".into()));
+        return Err(Error::BadPath(
+            "place-name IDs must fit in 10 bits (0..1023)".into(),
+        ));
     }
-    let member = Member { arc: ZONE_HEADERS, index: 0 };
+    let member = Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    };
     let mut headers = bridge.member(member)?;
     let at = zone_id
         .checked_mul(ZONE_RECORD)

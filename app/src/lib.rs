@@ -2700,13 +2700,15 @@ async fn stamp_ground_chunk(
     let bridge = state.need_bridge()?;
     kenon_core::zonemap::stamp_ground_chunk(
         &bridge,
-        zone,
-        target_x,
-        target_z,
-        source_zone,
-        source_x,
-        source_z,
-        season,
+        kenon_core::zonemap::GroundChunkStamp {
+            zone_id: zone,
+            target_x,
+            target_z,
+            source_zone,
+            source_x,
+            source_z,
+            season,
+        },
     )
     .map_err(|e| e.to_string())
 }
