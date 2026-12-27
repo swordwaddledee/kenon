@@ -870,7 +870,19 @@
 
   onMount(() => {
     loadIcons();
-    load(false);
+    const start = async () => {
+      try {
+        // Object editing mutates chunk members directly. Detach any chunks
+        // also referenced by another map/cell before exposing edit controls.
+        if (!readOnly) {
+          await invoke<boolean>("ensure_private_zone_chunks", { zone: current });
+        }
+        await load(false);
+      } catch (err) {
+        error = `Could not isolate this map's ground chunks before editing: ${String(err)}`;
+      }
+    };
+    void start();
     tableEntries("trainers").then((t) => (trainers = t)).catch(() => {});
     tableEntries("items").then((t) => (items = t)).catch(() => {});
     tableEntries("species").then((t) => (species = t)).catch(() => {});

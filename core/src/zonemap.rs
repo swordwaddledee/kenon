@@ -239,6 +239,76 @@ pub fn zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<Vec<(usize, usize,
         .collect())
 }
 
+/// Whether editing placed objects in this map needs a private copy of its
+/// ground chunks. Mode 0 matrices are visible in full to every zone that
+/// references them; mode 1 matrices are isolated by their per-cell zone IDs.
+/// Reused chunk members must be detached in either mode.
+fn chunks_need_private_copies(
+    matrix_mode: u16,
+    matrix_shared_by_other_zone: bool,
+    own_chunks: &[usize],
+    other_chunks: &HashSet<usize>,
+) -> bool {
+    if matrix_mode != 1 && matrix_shared_by_other_zone {
+        return true;
+    }
+    let mut seen = HashSet::new();
+    own_chunks.iter().any(|chunk| {
+        !seen.insert(*chunk) || other_chunks.contains(chunk)
+    })
+}
+
+/// Ensure prop edits cannot mutate a chunk still referenced by another cell
+/// or map. This is idempotent: the expensive clone is made only when sharing
+/// is present, and subsequent editor opens leave the private chunks alone.
+/// Returns true if the map had to be detached.
+pub fn ensure_private_chunks(bridge: &Bridge, zone_id: usize) -> Result<bool, Error> {
+    let zones = world::zones(bridge)?;
+    let zone = zones
+        .get(zone_id)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    let current = matrix(bridge, zone.matrix)?;
+    let cells = zone_chunks(bridge, zone_id)?;
+    if cells.is_empty() {
+        return Err(Error::BadPath(
+            "this map has no ground chunks to make independent".into(),
+        ));
+    }
+
+    let own_chunks: Vec<usize> = cells.iter().map(|(_, _, chunk)| *chunk).collect();
+    let own_set: HashSet<usize> = own_chunks.iter().copied().collect();
+    let matrix_shared = zones
+        .iter()
+        .any(|other| other.id != zone_id && other.matrix == zone.matrix);
+    let mut other_chunks = HashSet::new();
+    if current.mode == 1 || !matrix_shared {
+        // In a mode-1 matrix, another zone may share a chunk member even
+        // though its matrix cells are distinct. Also catch chunk reuse across
+        // otherwise independent matrices.
+        for other in zones.iter().filter(|other| other.id != zone_id) {
+            for (_, _, chunk) in zone_chunks(bridge, other.id)? {
+                if own_set.contains(&chunk) {
+                    other_chunks.insert(chunk);
+                }
+            }
+            if other_chunks.len() == own_set.len() {
+                break;
+            }
+        }
+    }
+
+    if !chunks_need_private_copies(current.mode, matrix_shared, &own_chunks, &other_chunks) {
+        return Ok(false);
+    }
+
+    let width_chunks = cells.iter().map(|(x, _, _)| x + 1).max().unwrap_or(0);
+    let height_chunks = cells.iter().map(|(_, z, _)| z + 1).max().unwrap_or(0);
+    // Resizing to the current footprint creates a private mode-0 matrix and
+    // independent copies of every source cell without trimming the map.
+    resize_zone(bridge, zone_id, width_chunks, height_chunks)?;
+    Ok(true)
+}
+
 /// The byte range occupied by a chunk's final object section.
 pub(crate) fn chunk_object_span(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
     let n = rd16(bytes, 2).ok_or_else(|| Error::Format("map chunk has no section count".into()))?
@@ -1600,6 +1670,16 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn shared_chunk_detection_requires_private_prop_copies() {
+        let no_shared = HashSet::new();
+        assert!(chunks_need_private_copies(0, true, &[1, 2], &no_shared));
+        assert!(chunks_need_private_copies(1, false, &[1, 1], &no_shared));
+        assert!(chunks_need_private_copies(1, true, &[1, 2], &HashSet::from([2])));
+        assert!(!chunks_need_private_copies(1, true, &[1, 2], &no_shared));
+        assert!(!chunks_need_private_copies(0, false, &[1, 2], &no_shared));
     }
 
     #[test]
