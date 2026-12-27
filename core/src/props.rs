@@ -396,7 +396,13 @@ fn texture_names(bridge: &Bridge, archive: u16, member: usize) -> Result<HashSet
     let mut names = HashSet::new();
     for block in crate::g3d::find_tex0(&bytes) {
         if let Some(tex) = crate::g3d::Tex0::parse(block) {
-            names.extend(tex.textures.into_iter().map(|t| t.name));
+            // A name alone is not enough: make sure the texture payload and
+            // a usable palette are present, just as the renderer will decode it.
+            for (index, info) in tex.textures.iter().enumerate() {
+                if tex.decode(index).is_some() {
+                    names.insert(info.name.clone());
+                }
+            }
         }
     }
     Ok(names)
