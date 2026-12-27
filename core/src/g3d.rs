@@ -263,6 +263,11 @@ impl<'a> Tex0<'a> {
     /// Texture `i` as RGBA, with its palette resolved (see the module
     /// note). `None` when it does not decode.
     pub fn decode(&self, i: usize) -> Option<Rgba> {
+        self.decode_with_palette(i, None)
+    }
+
+    /// Decode a texture using an explicit material palette pair when supplied.
+    pub fn decode_with_palette(&self, i: usize, palette_name: Option<&str>) -> Option<Rgba> {
         let t = self.textures.get(i)?;
         let bytes = t.format.bytes(t.width, t.height);
         let texel = self.texel.get(t.offset..t.offset + bytes)?;
@@ -270,6 +275,12 @@ impl<'a> Tex0<'a> {
             return decode(t, texel, &[]);
         }
         let need = t.format.colors() * 2;
+        if let Some(name) = palette_name {
+            let palette = self.palettes.iter().find(|p| p.name == name)?;
+            let palette_bytes = palette_extent(self, palette, need)?;
+            let image = decode(t, texel, palette_bytes)?;
+            return (invalid_palette_pixels(&image) == 0).then_some(image);
+        }
         let wanted = format!("{}_pl", t.name);
         if let Some(palette) = self.palettes.iter().find(|p| p.name == wanted) {
             return decode(t, texel, palette_extent(self, palette, need)?);
@@ -391,34 +402,81 @@ fn palette_for_texture<'a>(
         .map(|(palette, bytes, _, _)| (palette, bytes))
 }
 
-/// Check the source-side dependencies before advertising a model as importable.
-pub fn validate_btx0_textures(source: &[u8], required: &[String]) -> Result<(), String> {
-    if required.is_empty() {
+fn palette_for_named_texture<'a>(
+    tex: &'a Tex0<'a>,
+    info: &TextureInfo,
+    texel: &[u8],
+    palette_name: &str,
+) -> Option<(&'a PaletteInfo, Vec<u8>)> {
+    let palette = tex.palettes.iter().find(|p| p.name == palette_name)?;
+    let need = info.format.colors().checked_mul(2)?;
+    let available = palette_extent(tex, palette, need)?;
+    let image = decode(info, texel, available)?;
+    if invalid_palette_pixels(&image) != 0 {
+        return None;
+    }
+    let mut bytes = available.to_vec();
+    bytes.resize(need, 0);
+    Some((palette, bytes))
+}
+
+/// Validate material palette-pair names against their exact source textures.
+pub fn validate_btx0_dependencies(
+    source: &[u8],
+    required_textures: &[String],
+    palette_pairs: &[(String, String)],
+) -> Result<(), String> {
+    if required_textures.is_empty() {
         return Ok(());
     }
     let block = btx0_tex0(source)?;
     let tex = Tex0::parse(block).ok_or("source TEX0 dictionaries or offsets are invalid")?;
-    for name in required {
+    let mut pairs_by_texture = std::collections::HashMap::<&str, Vec<&str>>::new();
+    for (texture, palette) in palette_pairs {
+        pairs_by_texture.entry(texture).or_default().push(palette);
+    }
+    for name in required_textures {
         let index = tex.textures.iter().position(|info| info.name == *name)
             .ok_or_else(|| format!("source texture bank does not contain required texture {name}"))?;
         let info = &tex.textures[index];
         if info.format == Format::Compressed {
             return Err(format!("{name}: 4x4-compressed textures cannot yet be imported safely"));
         }
-        if info.format == Format::None || texture_bytes(&tex, info).is_none() {
-            return Err(format!("{name}: source texture data is unsupported or truncated"));
+        if info.format == Format::None {
+            return Err(format!("{name}: unsupported texture format"));
         }
-        if info.format != Format::Direct {
-            let texel = texture_bytes(&tex, info).ok_or_else(|| format!("{name}: source texels are truncated"))?;
-            if palette_for_texture(&tex, info, texel).is_none() {
-                return Err(format!("{name}: source palette is missing, truncated, or has invalid colour indices"));
+        let texel = texture_bytes(&tex, info)
+            .ok_or_else(|| format!("{name}: source texel data is truncated"))?;
+        if info.format == Format::Direct {
+            continue;
+        }
+        if let Some(palettes) = pairs_by_texture.get(name.as_str()) {
+            for palette in palettes {
+                palette_for_named_texture(&tex, info, texel, palette)
+                    .ok_or_else(|| format!("{name}: required material palette {palette} is missing, truncated, or has invalid colour indices"))?;
             }
-        }
-        if tex.decode(index).is_none() {
-            return Err(format!("{name}: source texture cannot be decoded"));
+        } else {
+            palette_for_texture(&tex, info, texel)
+                .ok_or_else(|| format!("{name}: source palette is missing, truncated, or has invalid colour indices"))?;
         }
     }
     Ok(())
+}
+
+/// Check the source-side dependencies before advertising a model as importable.
+pub fn validate_btx0_textures(source: &[u8], required: &[String]) -> Result<(), String> {
+    validate_btx0_dependencies(source, required, &[])
+}
+
+fn palette_data_matches(data: &[u8], offset: usize, expected: &[u8]) -> bool {
+    if offset > data.len() {
+        return false;
+    }
+    let end = offset.saturating_add(expected.len()).min(data.len());
+    let available = &data[offset..end];
+    let mut padded = vec![0u8; expected.len()];
+    padded[..available.len()].copy_from_slice(available);
+    padded == expected
 }
 
 fn texture_images_equal(a: &Rgba, b: &Rgba, width: usize, height: usize) -> bool {
@@ -472,7 +530,9 @@ fn patricia_nodes(names: &[String]) -> Result<Vec<u8>, String> {
         return Err("a G3D resource dictionary cannot exceed 255 entries".into());
     }
     let mut nodes = vec![PatriciaNode {
-        name: [0; 16], ref_bit: 127, left: 0, right: 0, entry: 255,
+        // Match Nitro's Patricia generator: root is a self-linked sentinel
+        // with entry index 0; traversal never treats it as a named resource.
+        name: [0; 16], ref_bit: 127, left: 0, right: 0, entry: 0,
     }];
     let mut order: Vec<usize> = (0..names.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(names[i].len()));
@@ -564,6 +624,19 @@ pub fn merge_btx0(
     source: &[u8],
     required: &[String],
 ) -> Result<Option<Vec<u8>>, String> {
+    merge_btx0_with_palettes(destination, source, required, &[])
+}
+
+/// Merge named textures and the model materials' exact named palette pairs.
+/// Exact palette resources are copied under their original names because the
+/// game's BMD0 material records bind palette names independently of textures.
+pub fn merge_btx0_with_palettes(
+    destination: &[u8],
+    source: &[u8],
+    required: &[String],
+    palette_pairs: &[(String, String)],
+) -> Result<Option<Vec<u8>>, String> {
+    validate_btx0_dependencies(source, required, palette_pairs)?;
     let mut required_names = required.to_vec();
     required_names.sort();
     required_names.dedup();
@@ -608,29 +681,36 @@ pub fn merge_btx0(
                 && source_info.color0 == existing_info.color0
                 && source_info.record[2..] == existing_info.record[2..]
                 && source_pixels == existing_pixels;
-            let source_image = source_tex.decode(source_index)
-                .ok_or_else(|| format!("{name}: source texture cannot be decoded"))?;
-            let target_image = destination_tex.decode(destination_index)
-                .ok_or_else(|| format!("{name}: destination texture cannot be decoded"))?;
-            if !same_record || !texture_images_equal(
-                &source_image, &target_image, source_info.width, source_info.height
-            ) {
+            let has_explicit_palette = palette_pairs.iter()
+                .any(|(texture, _)| texture == &name);
+            let pixels_match = if has_explicit_palette {
+                true // The paired palette is checked and merged independently below.
+            } else {
+                let source_image = source_tex.decode(source_index)
+                    .ok_or_else(|| format!("{name}: source texture cannot be decoded"))?;
+                let target_image = destination_tex.decode(destination_index)
+                    .ok_or_else(|| format!("{name}: destination texture cannot be decoded"))?;
+                texture_images_equal(
+                    &source_image, &target_image, source_info.width, source_info.height
+                )
+            };
+            if !same_record || !pixels_match {
                 return Err(format!("texture name conflict for {name}: destination data differs"));
             }
             continue;
         }
 
-        if source_info.format != Format::Direct {
+        if source_info.format != Format::Direct
+            && !palette_pairs.iter().any(|(texture, _)| texture == &name)
+        {
             let (source_palette, palette_bytes) = palette_for_texture(
                 &source_tex, source_info, source_pixels
             ).ok_or_else(|| format!("{name}: source palette is missing or cannot resolve the texture's indices"))?;
             let alias_name = format!("{}_pl", name);
             if let Some(existing) = destination_tex.palettes.iter().find(|p| p.name == alias_name) {
-                let current = palette_extent(&destination_tex, existing, palette_bytes.len())
-                    .ok_or_else(|| format!("palette {alias_name} is truncated"))?;
+                let offset = existing.offset;
                 if existing.record[2..] != source_palette.record[2..]
-                    || current.len() < palette_bytes.len()
-                    || current != palette_bytes.as_slice()
+                    || !palette_data_matches(&palette_data, offset, &palette_bytes)
                 {
                     return Err(format!("palette name conflict for {alias_name}: destination colours or flags differ"));
                 }
@@ -656,6 +736,41 @@ pub fn merge_btx0(
         align_eight(&mut texel_data);
         texture_records.push(TextureRecord { name, bytes: record });
         changed = true;
+    }
+
+    let mut exact_pairs = palette_pairs.to_vec();
+    exact_pairs.sort();
+    exact_pairs.dedup();
+    for (texture_name, palette_name) in exact_pairs {
+        let source_index = source_tex.textures.iter().position(|info| info.name == texture_name)
+            .ok_or_else(|| format!("source texture bank does not contain required texture {texture_name}"))?;
+        let source_info = &source_tex.textures[source_index];
+        if source_info.format == Format::Direct {
+            continue;
+        }
+        let source_pixels = texture_bytes(&source_tex, source_info)
+            .ok_or_else(|| format!("{texture_name}: source texel data is truncated"))?;
+        let (source_palette, palette_bytes) = palette_for_named_texture(
+            &source_tex, source_info, source_pixels, &palette_name
+        ).ok_or_else(|| format!("{texture_name}: material palette {palette_name} is missing or invalid"))?;
+        if let Some(existing) = palette_records.iter().find(|record| record.name == palette_name) {
+            let offset = u16::from_le_bytes([existing.bytes[0], existing.bytes[1]]) as usize * 8;
+            if existing.bytes[2..] != source_palette.record[2..]
+                || !palette_data_matches(&palette_data, offset, &palette_bytes)
+            {
+                return Err(format!("palette name conflict for {palette_name}: destination colours or flags differ"));
+            }
+        } else {
+            align_eight(&mut palette_data);
+            let offset = u16::try_from(palette_data.len() / 8)
+                .map_err(|_| "destination palette data exceeds the G3D offset range")?;
+            let mut record = source_palette.record;
+            record[..2].copy_from_slice(&offset.to_le_bytes());
+            palette_data.extend_from_slice(&palette_bytes);
+            align_eight(&mut palette_data);
+            palette_records.push(PaletteRecord { name: palette_name, bytes: record });
+            changed = true;
+        }
     }
 
     if !changed {
@@ -920,6 +1035,27 @@ mod tests {
     }
 
     #[test]
+    fn merges_exact_material_palette_pair_without_renaming_it() {
+        let destination = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
+        let source = sample_named_with_palette(
+            "u", "shared_pal", [0, 0x7C00, 0x03E0, 0x001F],
+        );
+        let pairs = vec![("u".to_string(), "shared_pal".to_string())];
+        validate_btx0_dependencies(&source, &["u".to_string()], &pairs).unwrap();
+        let merged = merge_btx0_with_palettes(
+            &destination, &source, &["u".to_string()], &pairs,
+        ).unwrap().unwrap();
+        let source_tex = Tex0::parse(find_tex0(&source)[0]).unwrap();
+        let merged_tex = Tex0::parse(find_tex0(&merged)[0]).unwrap();
+        assert!(merged_tex.palettes.iter().any(|palette| palette.name == "shared_pal"));
+        let expected = source_tex.decode_with_palette(0, Some("shared_pal")).unwrap();
+        let actual = merged_tex.decode_with_palette(1, Some("shared_pal")).unwrap();
+        assert_eq!(actual.get(1, 0), expected.get(1, 0));
+        assert_eq!(actual.get(2, 0), expected.get(2, 0));
+        assert!(merged_tex.decode_with_palette(1, Some("missing_palette")).is_none());
+    }
+
+    #[test]
     fn imports_a_fallback_palette_as_a_canonical_texture_palette() {
         let destination = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
         let source = sample_named_with_palette(
@@ -934,6 +1070,20 @@ mod tests {
         let merged_image = parsed.decode(1).unwrap();
         assert_eq!(merged_image.get(1, 0), source_image.get(1, 0));
         assert_eq!(merged_image.get(2, 0), source_image.get(2, 0));
+    }
+
+    #[test]
+    fn refuses_a_same_name_explicit_palette_with_different_colours() {
+        let destination = sample_named_with_palette(
+            "u", "shared_pal", [0, 0x001F, 0x03E0, 0x7C00],
+        );
+        let source = sample_named_with_palette(
+            "u", "shared_pal", [0, 0x7C00, 0x03E0, 0x001F],
+        );
+        let pairs = vec![("u".to_string(), "shared_pal".to_string())];
+        assert!(merge_btx0_with_palettes(
+            &destination, &source, &["u".to_string()], &pairs
+        ).is_err());
     }
 
     #[test]
@@ -972,6 +1122,14 @@ mod tests {
         assert_eq!(parsed.entry, 0);
         assert!(parsed.records.is_empty());
         assert!(parsed.names.is_empty());
+    }
+
+    #[test]
+    fn patricia_root_uses_the_nitro_sentinel_entry() {
+        let raw = patricia_nodes(&["tree".to_string()]).unwrap();
+        assert_eq!(raw[3], 0); // root sentinel entry index
+        assert_eq!(raw[1], 1); // first named node is linked from the root
+        assert_eq!(raw[2], 0); // opposite branch remains self-linked
     }
 
     #[test]

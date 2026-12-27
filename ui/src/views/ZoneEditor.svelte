@@ -80,7 +80,9 @@
     importable: boolean;
     importBlocker: string | null;
     requiresTextureImport: string[];
+    requiresPaletteImport: string[];
     missingSourceTextures: string[];
+    missingSourcePalettes: string[];
     missingTextures: string[];
   }
   interface GroundAsset {
@@ -93,6 +95,7 @@
     importable: boolean;
     importBlocker: string | null;
     requiresTextureImport: string[];
+    requiresPaletteImport: string[];
     missingTextures: string[];
   }
   interface MessageRef {
@@ -2024,19 +2027,25 @@
       candidate.sourceX === p.sourceX &&
       candidate.sourceZ === p.sourceZ
     ),
-    p.requiresTextureImport.length
-      ? `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ} · imports ${p.requiresTextureImport.length} texture(s)`
-      : `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}`,
+    (() => {
+      const imports = [
+        p.requiresTextureImport.length ? `${p.requiresTextureImport.length} texture(s)` : "",
+        p.requiresPaletteImport.length ? `${p.requiresPaletteImport.length} palette(s)` : "",
+      ].filter(Boolean);
+      return `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}${imports.length ? ` · imports ${imports.join(" + ")}` : ""}`;
+    })(),
   ] as [number, string]));
   const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.importable));
   const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.importable));
   const objectOptions = $derived(compatiblePropLibrary.map((p) => {
     const key = assetKey(p);
     const [label] = objectBase(p.name);
-    const textureHint = p.requiresTextureImport.length
-      ? ` · imports ${p.requiresTextureImport.length} texture(s)`
-      : "";
-    return [key, `${label || p.name} · ${p.sourceName} (${p.model})${textureHint}`] as [number, string];
+    const imports = [
+      p.requiresTextureImport.length ? `${p.requiresTextureImport.length} texture(s)` : "",
+      p.requiresPaletteImport.length ? `${p.requiresPaletteImport.length} palette(s)` : "",
+    ].filter(Boolean);
+    const dependencyHint = imports.length ? ` · imports ${imports.join(" + ")}` : "";
+    return [key, `${label || p.name} · ${p.sourceName} (${p.model})${dependencyHint}`] as [number, string];
   }));
   const tipLeft = $derived(Math.min(mouse.x + 14, (stage?.clientWidth ?? 9999) - 190));
   const stageCursor = $derived(adding ? "copy" : painting ? "crosshair" : "default");
@@ -2189,7 +2198,7 @@
             options={groundOptions}
             label="Search importable ground chunks"
           />
-          <p class="muted small">{importableGroundLibrary.length} full 32 × 32 ground chunks can be stamped into this map. Missing named textures and palettes are imported into the current environment's seasonal ground banks; the mesh, UVs, and gameplay tile attributes travel together.</p>
+          <p class="muted small">{importableGroundLibrary.length} full 32 × 32 ground chunks can be stamped into this map. Missing textures and exact named material palettes are imported into the current environment's seasonal ground banks; the mesh, UVs, and gameplay tile attributes travel together.</p>
         {:else}
           <p class="muted small">No ground chunks have complete, readable source texture banks for import.</p>
         {/if}
@@ -2220,7 +2229,7 @@
             icon={propAssetThumb}
             label="Search importable objects"
           />
-          <p class="muted small">{compatiblePropLibrary.length} models can be imported without changing this map's environment. Missing named textures and palettes are copied into its building texture bank. Imported models receive a new free ID, so existing placements are not redirected.</p>
+          <p class="muted small">{compatiblePropLibrary.length} models can be imported without changing this map's environment. Missing textures and exact named material palettes are copied into its building texture bank. Imported models receive a new free ID, so existing placements are not redirected.</p>
         {:else}
           <p class="muted small">No models have a complete, readable source texture set for import.</p>
         {/if}

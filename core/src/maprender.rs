@@ -284,16 +284,21 @@ impl Textures {
     }
 
     fn get(&mut self, name: &str) -> Option<Arc<Tex>> {
-        if let Some(t) = self.cache.get(name) {
+        self.get_with_palette(name, None)
+    }
+
+    fn get_with_palette(&mut self, name: &str, palette: Option<&str>) -> Option<Arc<Tex>> {
+        let key = format!("{name}\0{}", palette.unwrap_or(""));
+        if let Some(t) = self.cache.get(&key) {
             return t.clone();
         }
         let found = g3d::find_tex0(&self.bytes).into_iter().find_map(|block| {
             let tex = g3d::Tex0::parse(block)?;
             let i = tex.textures.iter().position(|t| t.name == name)?;
-            tex.decode(i)
+            tex.decode_with_palette(i, palette)
         });
         let found = found.map(|img| Arc::new(Tex::new(img)));
-        self.cache.insert(name.to_string(), found.clone());
+        self.cache.insert(key, found.clone());
         found
     }
 }
@@ -450,7 +455,8 @@ fn add_model(
 ) {
     for draw in &model.draws {
         let mat = &model.materials[draw.material];
-        let tex = mat.texture.as_deref().and_then(|n| textures.get(n));
+        let tex = mat.texture.as_deref()
+            .and_then(|name| textures.get_with_palette(name, mat.palette.as_deref()));
         let translucent = mat.alpha < 31 || tex.as_ref().is_some_and(|t| t.partial);
         if mat.alpha == 0 {
             continue;

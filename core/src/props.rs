@@ -357,8 +357,12 @@ pub struct PropAsset {
     pub import_blocker: Option<String>,
     /// Textures that will be added to the current map's building texture bank.
     pub requires_texture_import: Vec<String>,
+    /// Exact material palette names that will be imported.
+    pub requires_palette_import: Vec<String>,
     /// Required textures absent even from the source model's own bank.
     pub missing_source_textures: Vec<String>,
+    /// Required material palettes absent even from the source model's own bank.
+    pub missing_source_palettes: Vec<String>,
     pub missing_textures: Vec<String>,
 }
 
@@ -430,11 +434,28 @@ fn texture_names(bridge: &Bridge, archive: u16, member: usize) -> Result<HashSet
     }).map(|names| names.as_ref().clone())
 }
 
+fn texture_resources(bridge: &Bridge, archive: u16, member: usize) -> Result<(HashSet<String>, HashSet<String>), Error> {
+    let key = format!("map-asset-texture-resources/{archive}/{member}");
+    bridge.cached(&key, || {
+        let bytes = bridge.member(Member { arc: archive, index: member })?;
+        let mut textures = HashSet::new();
+        let mut palettes = HashSet::new();
+        for block in crate::g3d::find_tex0(&bytes) {
+            if let Some(tex) = crate::g3d::Tex0::parse(block) {
+                textures.extend(tex.textures.iter().map(|info| info.name.clone()));
+                palettes.extend(tex.palettes.iter().map(|info| info.name.clone()));
+            }
+        }
+        Ok((textures, palettes))
+    }).map(|resources| resources.as_ref().clone())
+}
+
 struct ModelRecord {
     id: u16,
     name: String,
     bytes: Vec<u8>,
     textures: HashSet<String>,
+    palette_pairs: HashSet<(String, String)>,
 }
 
 fn model_records(bytes: &[u8]) -> Vec<ModelRecord> {
@@ -447,8 +468,11 @@ fn model_records(bytes: &[u8]) -> Vec<ModelRecord> {
         if size < 16 { return None; }
         let model_bytes = bytes.get(file..file.checked_add(size)?)?.to_vec();
         let model = crate::nsbmd::parse(&model_bytes)?;
-        let textures = model.materials.into_iter().filter_map(|m| m.texture).collect();
-        Some(ModelRecord { id, name: model.name, bytes: model_bytes, textures })
+        let textures = model.materials.iter().filter_map(|material| material.texture.clone()).collect();
+        let palette_pairs = model.materials.iter().filter_map(|material| {
+            Some((material.texture.clone()?, material.palette.clone()?))
+        }).collect();
+        Some(ModelRecord { id, name: model.name, bytes: model_bytes, textures, palette_pairs })
     }).collect()
 }
 
@@ -464,6 +488,11 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
     let target_area = area_for_zone(bridge, zone)?;
     let current_target = building_location(bridge, target_area)?;
     let current_textures = texture_names(
+        bridge,
+        current_target.texture_archive,
+        current_target.texture_member,
+    )?;
+    let (current_texture_resources, current_palette_resources) = texture_resources(
         bridge,
         current_target.texture_archive,
         current_target.texture_member,
@@ -513,7 +542,7 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
             arc: location.texture_archive,
             index: location.texture_member,
         }).ok();
-        let source_textures = texture_names(
+        let (source_textures, source_palettes) = texture_resources(
             bridge,
             location.texture_archive,
             location.texture_member,
@@ -528,29 +557,48 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 missing.dedup();
                 missing
             };
-            let missing_current: Vec<String> = {
-                let mut missing: Vec<String> = model.textures.iter()
-                    .filter(|name| !current_textures.contains(*name))
+            let missing_source_palettes: Vec<String> = {
+                let mut missing: Vec<String> = model.palette_pairs.iter()
+                    .map(|(_, palette)| palette)
+                    .filter(|name| !source_palettes.contains(*name))
                     .cloned()
                     .collect();
                 missing.sort();
                 missing.dedup();
                 missing
             };
-            let mut import_blocker = if missing_source_textures.is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "missing from source texture bank: {}",
-                    missing_source_textures.join(", ")
-                ))
+            let missing_current: Vec<String> = {
+                let mut missing: Vec<String> = model.textures.iter()
+                    .filter(|name| !current_texture_resources.contains(*name))
+                    .cloned()
+                    .collect();
+                missing.sort();
+                missing.dedup();
+                missing
             };
+            let requires_palette_import: Vec<String> = {
+                let mut missing: Vec<String> = model.palette_pairs.iter()
+                    .map(|(_, palette)| palette)
+                    .filter(|name| !current_palette_resources.contains(*name))
+                    .cloned()
+                    .collect();
+                missing.sort();
+                missing.dedup();
+                missing
+            };
+            let mut source_blockers = Vec::new();
+            if !missing_source_textures.is_empty() {
+                source_blockers.push(format!("missing source textures: {}", missing_source_textures.join(", ")));
+            }
+            if !missing_source_palettes.is_empty() {
+                source_blockers.push(format!("missing source palettes: {}", missing_source_palettes.join(", ")));
+            }
+            let mut import_blocker = (!source_blockers.is_empty()).then(|| source_blockers.join("; "));
             if import_blocker.is_none() && !model.textures.is_empty() {
+                let required: Vec<String> = model.textures.iter().cloned().collect();
+                let pairs: Vec<(String, String)> = model.palette_pairs.iter().cloned().collect();
                 import_blocker = match &source_texture_bank {
-                    Some(bank) => crate::g3d::validate_btx0_textures(
-                        bank,
-                        &model.textures.iter().cloned().collect::<Vec<_>>(),
-                    ).err(),
+                    Some(bank) => crate::g3d::validate_btx0_dependencies(bank, &required, &pairs).err(),
                     None => Some("could not read the source building texture bank".into()),
                 };
             }
@@ -573,7 +621,9 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 importable: import_blocker.is_none(),
                 import_blocker,
                 requires_texture_import: missing_current.clone(),
+                requires_palette_import,
                 missing_source_textures,
+                missing_source_palettes,
                 missing_textures: if environment_area.is_some() {
                     Vec::new()
                 } else {
@@ -612,11 +662,10 @@ pub fn model_compatibility_issues(
         arc: target_location.model_archive,
         index: target_location.model_member,
     })?;
-    let target_textures = texture_names(
-        bridge,
-        target_location.texture_archive,
-        target_location.texture_member,
-    )?;
+    let target_texture_bank = bridge.member(Member {
+        arc: target_location.texture_archive,
+        index: target_location.texture_member,
+    })?;
     if placed.is_empty() {
         return Ok(Vec::new());
     }
@@ -631,7 +680,9 @@ pub fn model_compatibility_issues(
             .unwrap_or_else(|| format!("model {}", prop.model));
         let same_model = source.zip(target).is_some_and(|(a, b)| a.bytes == b.bytes);
         let textures_ok = target.is_some_and(|m| {
-            m.textures.iter().all(|name| target_textures.contains(name))
+            let required: Vec<String> = m.textures.iter().cloned().collect();
+            let pairs: Vec<(String, String)> = m.palette_pairs.iter().cloned().collect();
+            crate::g3d::validate_btx0_dependencies(&target_texture_bank, &required, &pairs).is_ok()
         });
         if !same_model || !textures_ok {
             issues.push(label);
@@ -677,10 +728,13 @@ pub fn import_prop_model(
     let target_texture_bank = bridge.member(target_texture_member)?;
     let mut required: Vec<String> = source.textures.iter().cloned().collect();
     required.sort();
-    let merged_textures = crate::g3d::merge_btx0(
+    let mut palette_pairs: Vec<(String, String)> = source.palette_pairs.iter().cloned().collect();
+    palette_pairs.sort();
+    let merged_textures = crate::g3d::merge_btx0_with_palettes(
         &target_texture_bank,
         &source_texture_bank,
         &required,
+        &palette_pairs,
     ).map_err(Error::BadPath)?;
 
     // Prepare the model-set change before writing either resource. Texture

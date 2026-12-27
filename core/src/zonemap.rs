@@ -92,16 +92,18 @@ fn prop_footprint_fits(
         && bottom <= map_height + 0.001
 }
 
-/// Check a zone-header start coordinate in both observed tile-coordinate
-/// conventions: zone-local tiles and absolute matrix tiles. If both are
-/// plausible, require both interpretations to remain inside the new bounds.
+/// Check a zone-header start coordinate in both observed map-coordinate
+/// conventions: zone-local world units and absolute matrix world units.
+/// The game's field renderer uses 16 world units per map tile.
 fn start_axis_fits(value: i32, origin_chunks: usize, old_chunks: usize, new_chunks: usize) -> bool {
     if value < 0 {
         return true; // rail maps use these fields for rail coordinates
     }
-    let origin = (origin_chunks * CHUNK_TILES) as i32;
-    let old_extent = (old_chunks * CHUNK_TILES) as i32;
-    let new_extent = (new_chunks * CHUNK_TILES) as i32;
+    let units_per_tile = 16i64;
+    let origin = (origin_chunks * CHUNK_TILES) as i64 * units_per_tile;
+    let old_extent = (old_chunks * CHUNK_TILES) as i64 * units_per_tile;
+    let new_extent = (new_chunks * CHUNK_TILES) as i64 * units_per_tile;
+    let value = value as i64;
     if value < old_extent && value >= new_extent {
         return false;
     }
@@ -110,7 +112,7 @@ fn start_axis_fits(value: i32, origin_chunks: usize, old_chunks: usize, new_chun
     {
         return false;
     }
-    // Values outside either tile range are treated as rail metadata.
+    // Values outside either map-coordinate range are treated as rail metadata.
     true
 }
 
@@ -1481,13 +1483,16 @@ mod ground_stamp_tests {
     }
 
     #[test]
-    fn start_coordinates_are_checked_in_local_and_matrix_space() {
-        assert!(start_axis_fits(5, 1, 2, 1));
-        assert!(!start_axis_fits(50, 1, 2, 1));
-        assert!(start_axis_fits(37, 1, 2, 2));
-        assert!(!start_axis_fits(70, 1, 2, 1));
+    fn start_coordinates_are_checked_in_world_units_and_matrix_space() {
+        // One tile is 16 world units; the old footprint is 64 tiles and
+        // the new footprint is 32 tiles.
+        assert!(start_axis_fits(5 * 16, 1, 2, 1));
+        assert!(!start_axis_fits(40 * 16, 1, 2, 1));
+        // Matrix-absolute coordinates include the first chunk's 512 units.
+        assert!(start_axis_fits(512 + 20 * 16, 1, 2, 1));
+        assert!(!start_axis_fits(512 + 40 * 16, 1, 2, 1));
         assert!(start_axis_fits(-1, 1, 2, 1));
-        assert!(start_axis_fits(99, 1, 2, 1)); // outside tile range: likely rail metadata
+        assert!(start_axis_fits(2000, 1, 2, 1)); // outside both map ranges: likely rail metadata
     }
 
     #[test]

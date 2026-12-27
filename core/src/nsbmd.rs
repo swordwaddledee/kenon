@@ -79,6 +79,8 @@ pub struct Material {
     pub name: String,
     /// The texture it names in the TEX0 of the set that goes with the model.
     pub texture: Option<String>,
+    /// The exact palette name in TEX0, when this material has a palette pair.
+    pub palette: Option<String>,
     /// Polygon alpha, 0 to 31 (31 is opaque).
     pub alpha: u8,
     pub cull: Cull,
@@ -329,24 +331,33 @@ fn parse_materials(m: &[u8]) -> Option<Vec<Material>> {
     let base = rd32(m, 0x08)? as usize;
     let b = m.get(base..)?;
     let tex_pairs = dict(b, rd16(b, 0)? as usize)?;
+    let pal_pairs = dict(b, rd16(b, 2)? as usize);
     let d = dict(b, 4)?;
     let mut texture = vec![None; d.count];
-    for i in 0..tex_pairs.count {
-        let r = tex_pairs.records.get(i)?;
-        let (list, count) = (
-            u16::from_le_bytes([r[0], r[1]]) as usize,
-            *r.get(2)? as usize,
-        );
-        for k in 0..count {
-            if let Some(&id) = b.get(list + k) {
-                if let Some(slot) = texture.get_mut(id as usize) {
-                    *slot = Some(tex_pairs.names[i].clone());
+    let mut palette = vec![None; d.count];
+    let apply_pairs = |pairs: &Dict<'_>, names: &mut Vec<Option<String>>| -> Option<()> {
+        for i in 0..pairs.count {
+            let r = pairs.records.get(i)?;
+            let (list, count) = (
+                u16::from_le_bytes([*r.first()?, *r.get(1)?]) as usize,
+                *r.get(2)? as usize,
+            );
+            for k in 0..count {
+                if let Some(&id) = b.get(list + k) {
+                    if let Some(slot) = names.get_mut(id as usize) {
+                        *slot = Some(pairs.names[i].clone());
+                    }
                 }
             }
         }
+        Some(())
+    };
+    apply_pairs(&tex_pairs, &mut texture)?;
+    if let Some(pairs) = &pal_pairs {
+        apply_pairs(pairs, &mut palette)?;
     }
     let mut out = Vec::new();
-    for (i, texture) in texture.into_iter().enumerate() {
+    for (i, (texture, palette)) in texture.into_iter().zip(palette).enumerate() {
         let a = d.offset(i)?;
         let diff_amb = rd32(b, a + 4)?;
         let spec_emi = rd32(b, a + 8)?;
@@ -361,6 +372,7 @@ fn parse_materials(m: &[u8]) -> Option<Vec<Material>> {
         out.push(Material {
             name: d.names[i].clone(),
             texture,
+            palette,
             alpha: ((poly >> 16) & 31) as u8,
             cull,
             vertex_color: diff_amb & 0x8000 != 0,

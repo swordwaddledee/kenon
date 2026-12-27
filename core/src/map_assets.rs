@@ -46,11 +46,7 @@ fn texture_names(bridge: &Bridge, set: usize) -> Result<HashSet<String>, Error> 
         let mut names = HashSet::new();
         for block in crate::g3d::find_tex0(&bytes) {
             if let Some(tex) = crate::g3d::Tex0::parse(block) {
-                for (index, info) in tex.textures.iter().enumerate() {
-                    if tex.decode(index).is_some() {
-                        names.insert(info.name.clone());
-                    }
-                }
+                names.extend(tex.textures.iter().map(|info| info.name.clone()));
             }
         }
         Ok(names)
@@ -70,8 +66,28 @@ fn ground_chunk_materials(bridge: &Bridge, chunk_id: usize) -> Result<HashSet<St
             .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid model offset")))?;
         let model = nsbmd::parse(model_bytes)
             .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
-        Ok(model.materials.into_iter().filter_map(|m| m.texture).collect())
+        Ok(model.materials.iter().filter_map(|material| material.texture.clone()).collect())
     }).map(|names| names.as_ref().clone())
+}
+
+/// The exact palette names paired with each ground model's material texture.
+fn ground_chunk_palette_pairs(
+    bridge: &Bridge,
+    chunk_id: usize,
+) -> Result<HashSet<(String, String)>, Error> {
+    let key = format!("map-asset-ground-palette-pairs/{chunk_id}");
+    bridge.cached(&key, || {
+        let bytes = bridge.member(Member { arc: CHUNKS, index: chunk_id })?;
+        let model_at = rd32(&bytes, 4)
+            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has no model offset")))? as usize;
+        let model_bytes = bytes.get(model_at..)
+            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid model offset")))?;
+        let model = nsbmd::parse(model_bytes)
+            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
+        Ok(model.materials.iter().filter_map(|material| {
+            Some((material.texture.clone()?, material.palette.clone()?))
+        }).collect())
+    }).map(|pairs| pairs.as_ref().clone())
 }
 
 /// Texture names required by every chunk in the selected map.
@@ -81,6 +97,28 @@ fn ground_materials(bridge: &Bridge, zone: usize) -> Result<HashSet<String>, Err
         names.extend(ground_chunk_materials(bridge, chunk_id)?);
     }
     Ok(names)
+}
+
+fn ground_palette_pairs(bridge: &Bridge, zone: usize) -> Result<HashSet<(String, String)>, Error> {
+    let mut pairs = HashSet::new();
+    for (_, _, chunk_id) in zonemap::zone_chunks(bridge, zone)? {
+        pairs.extend(ground_chunk_palette_pairs(bridge, chunk_id)?);
+    }
+    Ok(pairs)
+}
+
+fn palette_names(bridge: &Bridge, set: usize) -> Result<HashSet<String>, Error> {
+    let key = format!("map-asset-palette-names/{GROUND_TEXTURES}/{set}");
+    bridge.cached(&key, || {
+        let bytes = bridge.member(Member { arc: GROUND_TEXTURES, index: set })?;
+        let mut names = HashSet::new();
+        for block in crate::g3d::find_tex0(&bytes) {
+            if let Some(tex) = crate::g3d::Tex0::parse(block) {
+                names.extend(tex.palettes.iter().map(|palette| palette.name.clone()));
+            }
+        }
+        Ok(names)
+    }).map(|names| names.as_ref().clone())
 }
 
 fn seasonal_texture_sets_for_area(bridge: &Bridge, area: u16) -> Result<Vec<usize>, Error> {
@@ -182,12 +220,13 @@ pub fn create_custom_environment(
         .collect();
     let model_count = archive_visible_count(bridge, model_archive)?;
     let texture_count = archive_visible_count(bridge, texture_archive)?;
-    let slot_limit = (AREA_RECORD_COUNT - AREA_SEASON_END as usize)
-        .min(model_count)
-        .min(texture_count);
+    let first_appended_slot = model_count.max(texture_count);
+    let slot_limit = AREA_RECORD_COUNT - AREA_SEASON_END as usize;
     let mut chosen_slot = None;
     const RESERVED_AREA_IDS: [u16; 5] = [210, 211, 212, 244, 256];
-    for slot in 0..slot_limit {
+    // Never replace an original model/texture member, even when no map
+    // currently uses it. Custom environments append only new paired members.
+    for slot in first_appended_slot..slot_limit {
         let candidate_area = AREA_SEASON_END + slot as u16;
         // The field code has special cases for these house/center/gate IDs.
         if RESERVED_AREA_IDS.contains(&candidate_area)
@@ -196,7 +235,8 @@ pub fn create_custom_environment(
         {
             continue;
         }
-        // Do not take over a member override that the user created by hand.
+        // The slot is beyond the visible archive ends; a same-index loose
+        // override is nevertheless a user-owned asset and must not be taken.
         if project.member(model_archive, slot).is_some()
             || project.member(texture_archive, slot).is_some()
         {
@@ -236,6 +276,9 @@ pub fn create_custom_environment(
     let mut required_ground: Vec<String> = ground_materials(bridge, zone_id)?.into_iter().collect();
     required_ground.sort();
     required_ground.dedup();
+    let mut required_ground_palettes: Vec<(String, String)> =
+        ground_palette_pairs(bridge, zone_id)?.into_iter().collect();
+    required_ground_palettes.sort();
     let ground_bank = bridge.member(Member {
         arc: GROUND_TEXTURES,
         index: source_ground_set as usize,
@@ -245,10 +288,11 @@ pub fn create_custom_environment(
     {
         return Err(Error::Format("selected season's ground texture set is not a readable BTX0".into()));
     }
-    crate::g3d::validate_btx0_textures(&ground_bank, &required_ground)
-        .map_err(|reason| Error::BadPath(format!(
-            "the selected season's ground texture bank cannot render this map: {reason}"
-        )))?;
+    crate::g3d::validate_btx0_dependencies(
+        &ground_bank, &required_ground, &required_ground_palettes
+    ).map_err(|reason| Error::BadPath(format!(
+        "the selected season's ground texture bank cannot render this map: {reason}"
+    )))?;
 
     let source_models = bridge.member(Member {
         arc: model_archive,
@@ -272,6 +316,11 @@ pub fn create_custom_environment(
     // indoor/outdoor and other flags as the starting environment.
     let record_at = area_id * AREA_RECORD;
     area_file[record_at..record_at + AREA_RECORD].copy_from_slice(&source_record);
+    // Keep the area record's modelSetId consistent with the appended slot,
+    // even though the retail field loader also derives this member from areaId.
+    let model_set_id = u16::try_from(slot)
+        .map_err(|_| Error::BadPath("building model-set slot exceeds the area's 16-bit field".into()))?;
+    area_file[record_at..record_at + 2].copy_from_slice(&model_set_id.to_le_bytes());
     area_file[record_at + 2..record_at + 4]
         .copy_from_slice(&new_ground_set_u16.to_le_bytes());
 
@@ -318,12 +367,33 @@ fn ground_chunk_missing_for_area(
     source_chunk: usize,
 ) -> Result<Vec<String>, Error> {
     let required = ground_chunk_materials(bridge, source_chunk)?;
+    let mut required_names: Vec<String> = required.iter().cloned().collect();
+    required_names.sort();
+    let mut pairs: Vec<(String, String)> =
+        ground_chunk_palette_pairs(bridge, source_chunk)?.into_iter().collect();
+    pairs.sort();
     let mut missing = BTreeSet::new();
     for texture_set in seasonal_texture_sets_for_area(bridge, area)? {
-        let available = texture_names(bridge, texture_set)?;
-        for name in &required {
-            if !available.contains(name) {
-                missing.insert(name.clone());
+        let bytes = bridge.member(Member { arc: GROUND_TEXTURES, index: texture_set })?;
+        for name in &required_names {
+            let exact: Vec<(String, String)> = pairs.iter()
+                .filter(|(texture, _)| texture == name)
+                .cloned()
+                .collect();
+            let result = crate::g3d::validate_btx0_dependencies(&bytes, &[name.clone()], &exact);
+            if let Err(reason) = result {
+                if exact.is_empty() {
+                    missing.insert(name.clone());
+                } else {
+                    for (_, palette) in exact {
+                        missing.insert(format!("palette {palette}"));
+                    }
+                    if reason.contains("does not contain required texture")
+                        || reason.contains("texel data is truncated")
+                    {
+                        missing.insert(name.clone());
+                    }
+                }
             }
         }
     }
@@ -347,6 +417,8 @@ pub struct GroundAsset {
     pub import_blocker: Option<String>,
     /// Textures missing from at least one seasonal bank of the current environment.
     pub requires_texture_import: Vec<String>,
+    /// Exact material palettes missing from at least one seasonal bank.
+    pub requires_palette_import: Vec<String>,
     pub missing_textures: Vec<String>,
 }
 
@@ -371,6 +443,7 @@ fn source_ground_texture_blocker(
     bridge: &Bridge,
     area: u16,
     required: &[String],
+    palette_pairs: &[(String, String)],
 ) -> Option<String> {
     if required.is_empty() {
         return None;
@@ -384,7 +457,7 @@ fn source_ground_texture_blocker(
             Ok(bytes) => bytes,
             Err(error) => return Some(format!("source season {season} texture bank {set} cannot be read: {error}")),
         };
-        if let Err(error) = crate::g3d::validate_btx0_textures(&bytes, required) {
+        if let Err(error) = crate::g3d::validate_btx0_dependencies(&bytes, required, palette_pairs) {
             return Some(format!("source season {season}: {error}"));
         }
     }
@@ -417,6 +490,9 @@ pub fn import_ground_chunk_textures(
     }
     let mut required: Vec<String> = required_set.into_iter().collect();
     required.sort();
+    let mut palette_pairs: Vec<(String, String)> =
+        ground_chunk_palette_pairs(bridge, source_chunk)?.into_iter().collect();
+    palette_pairs.sort();
 
     let target_sets = seasonal_texture_sets_for_area(bridge, target_area)?;
     let source_sets = seasonal_texture_sets_for_area(bridge, source_area)?;
@@ -440,8 +516,9 @@ pub fn import_ground_chunk_textures(
             Some(bytes) => bytes.clone(),
             None => bridge.member(Member { arc: GROUND_TEXTURES, index: target_set })?,
         };
-        if let Some(merged) = crate::g3d::merge_btx0(&target_bytes, &source_bytes, &required)
-            .map_err(Error::BadPath)?
+        if let Some(merged) = crate::g3d::merge_btx0_with_palettes(
+            &target_bytes, &source_bytes, &required, &palette_pairs
+        ).map_err(Error::BadPath)?
         {
             staged.insert(target_set, merged);
         }
@@ -504,17 +581,24 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
     }
     let preferred_area = canonical_area(current_area);
     let mut current_available: Option<HashSet<String>> = None;
+    let mut current_palettes: Option<HashSet<String>> = None;
     for set in seasonal_texture_sets_for_area(bridge, current_area)? {
         let names = texture_names(bridge, set)?;
         match &mut current_available {
             Some(intersection) => intersection.retain(|name| names.contains(name)),
             None => current_available = Some(names),
         }
+        let palettes = palette_names(bridge, set)?;
+        match &mut current_palettes {
+            Some(intersection) => intersection.retain(|name| palettes.contains(name)),
+            None => current_palettes = Some(palettes),
+        }
     }
     let current_available = current_available.unwrap_or_default();
+    let current_palettes = current_palettes.unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut source_validation = HashMap::<(u16, Vec<String>), Option<String>>::new();
+    let mut source_validation = HashMap::<(u16, Vec<String>, Vec<(String, String)>), Option<String>>::new();
     for source in zones.iter() {
         let Ok(chunks) = zonemap::zone_chunks(bridge, source.id) else { continue };
         for (x, z, chunk_id) in chunks {
@@ -530,28 +614,38 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
                 Ok(names) => names,
                 Err(_) => continue,
             };
-            let current_match = candidate_textures.iter()
-                .find(|(area, available)| *area == preferred_area && required.is_subset(available))
-                .map(|(area, _)| *area);
-            let matching_area = current_match.or_else(|| {
-                candidate_textures.iter()
-                    .find(|(_, available)| required.is_subset(available))
-                    .map(|(area, _)| *area)
-            });
+            let mut matching_area = None;
+            for (candidate_area, available) in &candidate_textures {
+                if !required.is_subset(available) {
+                    continue;
+                }
+                if ground_chunk_missing_for_area(bridge, *candidate_area, chunk_id)?.is_empty() {
+                    matching_area = Some(*candidate_area);
+                    if *candidate_area == preferred_area {
+                        break;
+                    }
+                }
+            }
             let mut missing_textures: Vec<String> = required.iter().cloned()
                 .filter(|name| !current_available.contains(name))
                 .collect();
             missing_textures.sort();
-            let required_key: Vec<String> = {
-                let mut names: Vec<String> = required.iter().cloned().collect();
-                names.sort();
-                names
-            };
-            let validation_key = (canonical_area(source.area), required_key);
+            let mut required_key: Vec<String> = required.iter().cloned().collect();
+            required_key.sort();
+            let mut palette_key: Vec<(String, String)> =
+                ground_chunk_palette_pairs(bridge, chunk_id)?.into_iter().collect();
+            palette_key.sort();
+            let validation_key = (canonical_area(source.area), required_key.clone(), palette_key.clone());
             let import_blocker = source_validation.entry(validation_key).or_insert_with(|| {
-                let names: Vec<String> = required.iter().cloned().collect();
-                source_ground_texture_blocker(bridge, source.area, &names)
+                source_ground_texture_blocker(bridge, source.area, &required_key, &palette_key)
             }).clone();
+            let mut requires_palette_import: Vec<String> = palette_key.iter()
+                .map(|(_, palette)| palette)
+                .filter(|name| !current_palettes.contains(*name))
+                .cloned()
+                .collect();
+            requires_palette_import.sort();
+            requires_palette_import.dedup();
             out.push(GroundAsset {
                 source_zone: source.id,
                 source_x: x,
@@ -562,6 +656,7 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
                 importable: import_blocker.is_none(),
                 import_blocker,
                 requires_texture_import: missing_textures.clone(),
+                requires_palette_import,
                 missing_textures: if matching_area.is_some() { Vec::new() } else { missing_textures },
             });
         }
@@ -640,6 +735,7 @@ fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error>
     let zones = world::zones(bridge)?;
     let labels = area_names(&zones);
     let required = ground_materials(bridge, zone)?;
+    let required_palette_pairs = ground_palette_pairs(bridge, zone)?;
     let existing_props = props::props(bridge, zone)?;
     let mut candidates = BTreeSet::new();
     candidates.insert(0u16);
@@ -665,9 +761,10 @@ fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error>
             vec![area]
         };
 
-        let mut missing = BTreeSet::new();
         let mut reason = Vec::new();
         let mut seasonal_texture_sets = Vec::new();
+        let required_names: Vec<String> = required.iter().cloned().collect();
+        let required_pairs: Vec<(String, String)> = required_palette_pairs.iter().cloned().collect();
         for season_area in seasons {
             let at = season_area as usize * AREA_RECORD;
             let Some(season_rec) = area_file.get(at..at + AREA_RECORD) else {
@@ -676,25 +773,16 @@ fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error>
             };
             let tex_set = rd16(season_rec, 2).unwrap_or(0);
             seasonal_texture_sets.push(tex_set);
-            match texture_names(bridge, tex_set as usize) {
-                Ok(found) => {
-                    for name in &required {
-                        if !found.contains(name) {
-                            missing.insert(name.clone());
-                        }
+            match bridge.member(Member { arc: GROUND_TEXTURES, index: tex_set as usize }) {
+                Ok(bytes) => {
+                    if let Err(error) = crate::g3d::validate_btx0_dependencies(
+                        &bytes, &required_names, &required_pairs
+                    ) {
+                        reason.push(format!("ground texture set {tex_set}: {error}"));
                     }
                 }
-                Err(e) => reason.push(format!("ground texture set {tex_set} cannot be read: {e}")),
+                Err(error) => reason.push(format!("ground texture set {tex_set} cannot be read: {error}")),
             }
-        }
-        if !missing.is_empty() {
-            let names: Vec<_> = missing.iter().take(4).cloned().collect();
-            let more = missing.len().saturating_sub(names.len());
-            reason.push(format!(
-                "missing ground textures: {}{}",
-                names.join(", "),
-                if more > 0 { format!(" and {more} more") } else { String::new() }
-            ));
         }
 
         // Existing object records store only a model ID. Require the target
