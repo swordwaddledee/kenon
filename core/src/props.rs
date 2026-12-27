@@ -548,9 +548,6 @@ pub fn model_compatibility_issues(
     target_area: u16,
     placed: &[Prop],
 ) -> Result<Vec<String>, Error> {
-    if placed.is_empty() {
-        return Ok(Vec::new());
-    }
     let source_location = building_location(bridge, source_area)?;
     let target_location = building_location(bridge, target_area)?;
     let source_set = bridge.member(Member {
@@ -566,6 +563,9 @@ pub fn model_compatibility_issues(
         target_location.texture_archive,
         target_location.texture_member,
     )?;
+    if placed.is_empty() {
+        return Ok(Vec::new());
+    }
     let source_models = model_records(&source_set);
     let target_models = model_records(&target_set);
     let mut issues = Vec::new();
