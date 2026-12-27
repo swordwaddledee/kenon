@@ -93,7 +93,9 @@ fn prop_footprint_fits(
 
 /// Check a zone-header start coordinate in both observed map-coordinate
 /// conventions: zone-local world units and absolute matrix world units.
-/// The game's field renderer uses 16 world units per map tile.
+/// Their ranges can overlap when the matrix offset is smaller than the old
+/// map extent. In that ambiguous range, reject a shrink if either interpretation
+/// would move the start outside the new footprint rather than guessing.
 fn start_axis_fits(value: i32, origin_chunks: usize, old_chunks: usize, new_chunks: usize) -> bool {
     if value < 0 {
         return true; // rail maps use these fields for rail coordinates
@@ -1616,9 +1618,14 @@ mod ground_stamp_tests {
         // the new footprint is 32 tiles.
         assert!(start_axis_fits(5 * 16, 1, 2, 1));
         assert!(!start_axis_fits(40 * 16, 1, 2, 1));
-        // Matrix-absolute coordinates include the first chunk's 512 units.
-        assert!(start_axis_fits(512 + 20 * 16, 1, 2, 1));
-        assert!(!start_axis_fits(512 + 40 * 16, 1, 2, 1));
+        // An absolute coordinate with a non-overlapping matrix origin is
+        // distinguishable from a zone-local coordinate.
+        assert!(start_axis_fits(3 * 32 * 16 + 20 * 16, 3, 2, 1));
+        assert!(!start_axis_fits(3 * 32 * 16 + 40 * 16, 3, 2, 1));
+        // With a one-chunk origin the ranges overlap: this value is safe as an
+        // absolute coordinate but outside the local footprint, so reject it
+        // conservatively instead of guessing which convention the ROM uses.
+        assert!(!start_axis_fits(512 + 20 * 16, 1, 2, 1));
         assert!(start_axis_fits(-1, 1, 2, 1));
         assert!(start_axis_fits(2000, 1, 2, 1)); // outside both map ranges: likely rail metadata
     }
