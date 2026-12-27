@@ -1591,7 +1591,6 @@
   async function undoStep() {
     const step = undo.at(-1);
     if (!step || readOnly || !map) return;
-    undo = undo.slice(0, -1);
     try {
       if (step.t === "tiles") {
         setLocal(step.before);
@@ -1667,6 +1666,7 @@
         if (picked?.kind === step.kind && picked.index === step.index) picked = null;
         await load();
       }
+      undo = undo.slice(0, -1);
       play("cancel");
       onSaved();
     } catch (err) {
