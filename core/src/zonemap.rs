@@ -258,6 +258,123 @@ fn chunks_need_private_copies(
     })
 }
 
+/// Copy a zone's chunk references into a private mode-0 matrix without
+/// filling empty cells or changing the original matrix coordinates.
+fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
+    let zones = world::zones(bridge)?;
+    let zone = zones
+        .get(zone_id)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    let old_matrix = matrix(bridge, zone.matrix)?;
+    let old_matrix_bytes = bridge.member(Member {
+        arc: MATRICES,
+        index: zone.matrix as usize,
+    })?;
+    let cell_count = old_matrix
+        .width
+        .checked_mul(old_matrix.height)
+        .ok_or_else(|| Error::Format("map matrix cell count overflows".into()))?;
+    let mut owned = Vec::new();
+    for cell in 0..cell_count {
+        let chunk = *old_matrix
+            .chunks
+            .get(cell)
+            .ok_or_else(|| Error::Format("map matrix chunk table is truncated".into()))?;
+        if chunk == u32::MAX {
+            continue;
+        }
+        if old_matrix.mode == 1
+            && old_matrix.zones.get(cell) != Some(&(zone_id as u32))
+        {
+            continue;
+        }
+        owned.push((cell, chunk as usize));
+    }
+    if owned.is_empty() {
+        return Err(Error::BadPath(
+            "this map has no ground chunks to make independent".into(),
+        ));
+    }
+
+    let new_matrix_id = next_archive_member(bridge, MATRICES)?;
+    if new_matrix_id >= 255 {
+        return Err(Error::BadPath(
+            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
+        ));
+    }
+    let next_chunk = next_archive_member(bridge, CHUNKS)?;
+    let chunk_end = next_chunk
+        .checked_add(owned.len())
+        .ok_or_else(|| Error::BadPath("ground chunk member index overflows".into()))?;
+    if chunk_end > u32::MAX as usize {
+        return Err(Error::BadPath(
+            "no free ground chunk member indices remain".into(),
+        ));
+    }
+    let project = bridge
+        .project()
+        .cloned()
+        .ok_or_else(|| Error::BadPath("no project is open: changes need a mod to go in".into()))?;
+
+    let matrix_len = 8usize
+        .checked_add(
+            cell_count
+                .checked_mul(4)
+                .ok_or_else(|| Error::Format("map matrix size overflows".into()))?,
+        )
+        .ok_or_else(|| Error::Format("map matrix size overflows".into()))?;
+    let mut matrix_bytes = vec![0u8; matrix_len];
+    matrix_bytes[8..].fill(0xFF);
+    if let Some(reserved) = rd16(&old_matrix_bytes, 2) {
+        matrix_bytes[2..4].copy_from_slice(&reserved.to_le_bytes());
+    }
+    matrix_bytes[0..2].copy_from_slice(&0u16.to_le_bytes());
+    matrix_bytes[4..6].copy_from_slice(&(old_matrix.width as u16).to_le_bytes());
+    matrix_bytes[6..8].copy_from_slice(&(old_matrix.height as u16).to_le_bytes());
+
+    // Copy source members byte-for-byte so mixed raw/LZ archive entries keep
+    // their own storage form. Every matrix cell gets a distinct new member.
+    for (offset, (cell, source)) in owned.iter().enumerate() {
+        let stored = bridge.member_stored(Member {
+            arc: CHUNKS,
+            index: *source,
+        })?;
+        let target = next_chunk + offset;
+        project
+            .write_member(CHUNKS, target, &stored)
+            .map_err(|error| Error::Missing(error.to_string()))?;
+        let at = 8 + cell * 4;
+        matrix_bytes[at..at + 4].copy_from_slice(&(target as u32).to_le_bytes());
+    }
+
+    let headers_member = Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    };
+    let mut headers = bridge.member(headers_member)?;
+    let header_at = zone_id
+        .checked_mul(ZONE_RECORD)
+        .and_then(|base| base.checked_add(4))
+        .ok_or_else(|| Error::BadPath("zone matrix header offset overflows".into()))?;
+    let header_slot = headers
+        .get_mut(header_at..header_at + 2)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+
+    // New chunks and their matrix are complete before the zone header changes.
+    crate::catalog::write_member(
+        bridge,
+        Member {
+            arc: MATRICES,
+            index: new_matrix_id,
+        },
+        &matrix_bytes,
+    )?;
+    header_slot.copy_from_slice(&(new_matrix_id as u16).to_le_bytes());
+    crate::catalog::write_member(bridge, headers_member, &headers)?;
+    bridge.invalidate();
+    Ok(())
+}
+
 /// Ensure prop edits cannot mutate a chunk still referenced by another cell
 /// or map. This is idempotent: the expensive clone is made only when sharing
 /// is present, and subsequent editor opens leave the private chunks alone.
@@ -301,11 +418,8 @@ pub fn ensure_private_chunks(bridge: &Bridge, zone_id: usize) -> Result<bool, Er
         return Ok(false);
     }
 
-    let width_chunks = cells.iter().map(|(x, _, _)| x + 1).max().unwrap_or(0);
-    let height_chunks = cells.iter().map(|(_, z, _)| z + 1).max().unwrap_or(0);
-    // Resizing to the current footprint creates a private mode-0 matrix and
-    // independent copies of every source cell without trimming the map.
-    resize_zone(bridge, zone_id, width_chunks, height_chunks)?;
+    // Preserve the exact existing matrix footprint, including internal holes.
+    detach_zone_chunks(bridge, zone_id)?;
     Ok(true)
 }
 
