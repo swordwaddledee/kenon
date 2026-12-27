@@ -756,6 +756,37 @@ pub fn set_zone_matrix(bridge: &Bridge, zone_id: usize, matrix_id: u16) -> Resul
     crate::catalog::write_member(bridge, member, &headers)
 }
 
+/// Convert a grid-position event to a tile rectangle. Rail records reuse
+/// the same byte offsets for railIndex/lineGrid/widthGrid/lineSize/widthSize;
+/// those values are not map tiles and must not participate in map bounds.
+fn event_grid_bounds(
+    kind: &str,
+    rail: bool,
+    value: impl Fn(&str) -> i64,
+) -> (i64, i64, i64, i64) {
+    if rail {
+        return (-1, -1, 0, 0);
+    }
+    match kind {
+        "npc" => (value("gridX"), value("gridZ"), 1, 1),
+        "bg" => (value("x"), value("z"), 1, 1),
+        // Warp positions are stored in sixteenths of a tile.
+        "warp" => (
+            value("x") >> 4,
+            value("z") >> 4,
+            value("sizeX").max(1),
+            value("sizeZ").max(1),
+        ),
+        "pos" => (
+            value("x"),
+            value("z"),
+            value("sizeX").max(1),
+            value("sizeZ").max(1),
+        ),
+        _ => (-1, -1, 0, 0),
+    }
+}
+
 /// A zone's map and events.
 pub fn zone_map(bridge: &Bridge, zone_id: usize) -> Result<ZoneMap, Error> {
     let zones = world::zones(bridge)?;
@@ -818,19 +849,7 @@ pub fn zone_map(bridge: &Bridge, zone_id: usize) -> Result<ZoneMap, Error> {
             let f = &array.fields;
             let g = |n: &str| get(&file, base, f, n);
             let rail = g("posType") != 0;
-            let (x, z, w, h) = match array.name.as_str() {
-                "npc" if !rail => (g("gridX"), g("gridZ"), 1, 1),
-                "bg" if !rail => (g("x"), g("z"), 1, 1),
-                // Warp positions are in sixteenths of a tile.
-                "warp" if !rail => (
-                    g("x") >> 4,
-                    g("z") >> 4,
-                    g("sizeX").max(1),
-                    g("sizeZ").max(1),
-                ),
-                "pos" => (g("x"), g("z"), g("sizeX").max(1), g("sizeZ").max(1)),
-                _ => (-1, -1, 0, 0),
-            };
+            let (x, z, w, h) = event_grid_bounds(&array.name, rail, &g);
             let event_id = g("eventId") as u16;
             let trainer = (array.name == "npc")
                 .then(|| match event_id {
@@ -1581,6 +1600,38 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn rail_event_positions_are_not_treated_as_grid_tiles() {
+        // For rail triggers these overlapping fields actually mean
+        // railIndex, lineGrid, widthGrid, lineSize and widthSize.
+        let rail_value = |name: &str| match name {
+            "x" => 12,
+            "z" => 9,
+            "sizeX" => 4,
+            "sizeZ" => 3,
+            _ => 0,
+        };
+        for kind in ["npc", "bg", "warp", "pos"] {
+            assert_eq!(
+                event_grid_bounds(kind, true, rail_value),
+                (-1, -1, 0, 0),
+                "{kind} rail coordinates must not be treated as map tiles"
+            );
+        }
+
+        // The grid form remains visible to the resize bounds check.
+        assert_eq!(
+            event_grid_bounds("pos", false, |name| match name {
+                "x" => 12,
+                "z" => 9,
+                "sizeX" => 4,
+                "sizeZ" => 3,
+                _ => 0,
+            }),
+            (12, 9, 4, 3)
+        );
     }
 
     #[test]
