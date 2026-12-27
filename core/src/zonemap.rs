@@ -289,16 +289,18 @@ pub fn stamp_ground_chunk(
 
     // Add the copied chunk and cloned matrix as independent mod members.
     let new_chunk = next_archive_member(bridge, CHUNKS)?;
-    if new_chunk > u32::MAX as usize {
+    if new_chunk >= u32::MAX as usize {
         return Err(Error::BadPath("no free chunk member index remains".into()));
     }
     crate::catalog::write_member(bridge, Member { arc: CHUNKS, index: new_chunk }, &merged)?;
 
     let mut matrix_bytes = bridge.member(Member { arc: MATRICES, index: old_matrix as usize })?;
     let chunk_at = 8 + matrix_cell * 4;
-    matrix_bytes[chunk_at..chunk_at + 4].copy_from_slice(&(new_chunk as u32).to_le_bytes());
+    let chunk_slot = matrix_bytes.get_mut(chunk_at..chunk_at + 4)
+        .ok_or_else(|| Error::Format("map matrix chunk table is truncated".into()))?;
+    chunk_slot.copy_from_slice(&(new_chunk as u32).to_le_bytes());
     let new_matrix = next_archive_member(bridge, MATRICES)?;
-    if new_matrix > u16::MAX as usize {
+    if new_matrix >= u16::MAX as usize {
         return Err(Error::BadPath("no free map matrix ID remains".into()));
     }
     crate::catalog::write_member(
