@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { asset } from "../lib/backend";
+  import { asset, saveTextBank, textBank } from "../lib/backend";
+  import { fromEditText } from "../lib/msgtokens";
   import { once } from "morphe/cache.svelte";
   import { tableEntries, type Entry } from "../lib/tables";
   import { play } from "../lib/sfx";
@@ -9,8 +10,8 @@
   import SearchSelect from "morphe/SearchSelect.svelte";
   import ZoneEditor from "./ZoneEditor.svelte";
 
-  // Unova as the game's Town Map draws it, with its cities, routes and
-  // places from the map's own table.
+  // The game's Town Map is a reference; the slot picker below exposes every
+  // zone, including maps which have no Town Map marker.
   let {
     readOnly,
     onOpen,
@@ -25,9 +26,16 @@
     y: number;
     fly: boolean;
   }
+  interface ZoneSlot {
+    id: number;
+    name: string;
+    place: string;
+    placeId: number;
+  }
   interface Zone {
     id: number;
     name: string;
+    placeId: number;
     encounters: number | null;
     music: number[];
     trainers: [number, [number, number] | null][];
@@ -72,6 +80,14 @@
     return () => cancelAnimationFrame(frameId);
   });
   let zones = $state<Zone[]>([]);
+  // Every game map slot, including interiors and maps absent from the Town Map.
+  let allZones = $state<ZoneSlot[]>([]);
+  let mapSetup = $state<{ zone: number; width: number; height: number; placeId: number } | null>(null);
+  let locationName = $state("");
+  let savingLocation = $state(false);
+  let resizeWidth = $state(1);
+  let resizeHeight = $state(1);
+  let resizingMap = $state(false);
   let trainerNames = $state<Entry[]>([]);
   // The largest whole scale that fits the pane, unless the user zoomed.
   let fit = $state(3);
@@ -91,6 +107,7 @@
     once("spots", () => invoke<Spot[]>("map_spots"))
       .then((s) => (spots = s))
       .catch((e) => (error = String(e)));
+    invoke<ZoneSlot[]>("zones").then((z) => (allZones = z)).catch((e) => (error = String(e)));
     tableEntries("trainers").then((t) => (trainerNames = t)).catch(() => {});
     return () => audio?.pause();
   });
@@ -145,6 +162,8 @@
     play("decide");
     selected = spot;
     zones = [];
+    mapSetup = null;
+    locationName = "";
     placeError = null;
     loadingPlace = true;
     try {
@@ -154,6 +173,141 @@
       placeError = String(e);
     } finally {
       loadingPlace = false;
+    }
+  }
+
+  async function chooseMapSlot(zone: number) {
+    const slot = allZones.find((z) => z.id === zone);
+    if (!slot || loadingPlace) return;
+    play("decide");
+    selected = { zone, place: slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
+    zones = [];
+    mapSetup = null;
+    placeError = null;
+    loadingPlace = true;
+    try {
+      const [related, map] = await Promise.all([
+        invoke<Zone[]>("map_place", { zone }),
+        invoke<{ width: number; height: number; zone: { placeId: number; place: string } }>("zone_map", { zone }),
+      ]);
+      zones = related;
+      selected = { zone, place: map.zone.place || slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
+      locationName = map.zone.place || slot.place || slot.name;
+      mapSetup = { zone, width: map.width, height: map.height, placeId: map.zone.placeId };
+      resizeWidth = Math.max(1, Math.ceil(map.width / 32));
+      resizeHeight = Math.max(1, Math.ceil(map.height / 32));
+    } catch (e) {
+      placeError = String(e);
+    } finally {
+      loadingPlace = false;
+    }
+  }
+
+  async function saveLocationName() {
+    const setup = mapSetup;
+    const nextName = locationName.trim();
+    if (!setup || !nextName || savingLocation) return;
+    savingLocation = true;
+    placeError = null;
+    try {
+      const names = await textBank(2, 89);
+      const previousName = allZones.find((z) => z.placeId === setup.placeId)?.place ?? "";
+      if (!Number.isInteger(setup.placeId) || setup.placeId < 0 || setup.placeId >= names.length) {
+        throw new Error(`The map's place-name entry ${setup.placeId} is outside text bank 89.`);
+      }
+      names[setup.placeId] = fromEditText(nextName);
+      await saveTextBank(2, 89, names);
+      const rename = (full: string) =>
+        previousName && full.startsWith(previousName)
+          ? nextName + full.slice(previousName.length)
+          : full;
+      allZones = allZones.map((z) => z.placeId === setup.placeId
+        ? { ...z, place: nextName, name: rename(z.name) }
+        : z);
+      if (selected) selected = { ...selected, place: nextName };
+      zones = zones.map((z) => z.placeId === setup.placeId
+        ? { ...z, place: nextName, name: rename(z.name) }
+        : z);
+      await onSaved();
+    } catch (e) {
+      placeError = `Could not save the location name: ${String(e)}`;
+    } finally {
+      savingLocation = false;
+    }
+  }
+
+  async function makeSeparateLocationName() {
+    const setup = mapSetup;
+    const nextName = locationName.trim();
+    if (!setup || !nextName || savingLocation || readOnly) return;
+    savingLocation = true;
+    placeError = null;
+    try {
+      const names = await textBank(2, 89);
+      const used = new Set(allZones.map((z) => z.placeId));
+      let placeId = names.findIndex((entry, index) =>
+        index < 1024 && !used.has(index) && !entry.trim()
+      );
+      if (placeId < 0) placeId = names.length;
+      if (placeId >= 1024) {
+        throw new Error("The Black/White place-name table is full (maximum ID 1023).");
+      }
+      if (placeId > names.length) names.length = placeId + 1;
+      names[placeId] = fromEditText(nextName);
+      await saveTextBank(2, 89, names);
+      await invoke("set_zone_place_name", { zone: setup.zone, placeId });
+
+      const previousName = allZones.find((z) => z.id === setup.zone)?.place ?? "";
+      const rename = (full: string) =>
+        previousName && full.startsWith(previousName)
+          ? nextName + full.slice(previousName.length)
+          : nextName;
+      allZones = allZones.map((z) => z.id === setup.zone
+        ? { ...z, placeId, place: nextName, name: rename(z.name) }
+        : z);
+      zones = await invoke<Zone[]>("map_place", { zone: setup.zone });
+      selected = selected ? { ...selected, place: nextName } : selected;
+      mapSetup = { ...setup, placeId };
+      await onSaved();
+    } catch (e) {
+      placeError = `Could not create a separate location name: ${String(e)}`;
+    } finally {
+      savingLocation = false;
+    }
+  }
+
+  async function resizeMap() {
+    const setup = mapSetup;
+    const width = Number(resizeWidth);
+    const height = Number(resizeHeight);
+    if (!setup || resizingMap || readOnly) return;
+    if (!Number.isInteger(width) || !Number.isInteger(height)
+      || width < 1 || height < 1 || width > 30 || height > 30) {
+      placeError = "Map width and height must each be between 1 and 30 chunks.";
+      return;
+    }
+    const oldWidth = Math.max(1, Math.ceil(setup.width / 32));
+    const oldHeight = Math.max(1, Math.ceil(setup.height / 32));
+    if (width === oldWidth && height === oldHeight) return;
+    if ((width < oldWidth || height < oldHeight)
+      && !window.confirm("This resize will remove map chunks outside the new footprint. Continue?")) {
+      return;
+    }
+    resizingMap = true;
+    placeError = null;
+    try {
+      await invoke("resize_zone", { zone: setup.zone, widthChunks: width, heightChunks: height });
+      const map = await invoke<{ width: number; height: number; zone: { placeId: number } }>(
+        "zone_map", { zone: setup.zone }
+      );
+      mapSetup = { ...setup, width: map.width, height: map.height, placeId: map.zone.placeId };
+      resizeWidth = Math.max(1, Math.ceil(map.width / 32));
+      resizeHeight = Math.max(1, Math.ceil(map.height / 32));
+      await onSaved();
+    } catch (e) {
+      placeError = `Could not resize this map: ${String(e)}`;
+    } finally {
+      resizingMap = false;
     }
   }
 
@@ -197,10 +351,23 @@
 {:else}
 <div class="world">
   <section class="map">
+    <header class="builder-intro">
+      <h1>Januz Map Builder</h1>
+      <p>Choose a Pokémon Black/White map slot, give the location its Januz name, then build it using the 3D map editor.</p>
+    </header>
     {#if error}
       <p class="bad pad">{error}</p>
     {/if}
     {#if placeError}<p class="bad pad">{placeError}</p>{/if}
+    <div class="find">
+      <SearchSelect
+        value={selected?.zone ?? -1}
+        label="Choose a map slot"
+        options={[[-1, "Choose a map slot..."], ...allZones.map((z): [number, string] => [z.id, z.id + ": " + z.name])]}
+        onchange={(id) => id >= 0 && chooseMapSlot(id)}
+      />
+      <span class="muted">Choose a Black/White map slot to rebuild as a Januz town, route, forest, cave, or interior.</span>
+    </div>
     {#if spots.length}
       <div class="find">
         <SearchSelect
@@ -212,7 +379,7 @@
             if (s) choose(s);
           }}
         />
-        <span class="muted">Click a place to edit its maps. Ctrl+wheel zooms, middle-drag moves.</span>
+        <span class="muted">The Town Map is a reference only. Ctrl+wheel zooms; middle-drag moves.</span>
       </div>
     {/if}
     {#if hover && tip}
@@ -222,7 +389,7 @@
     <div class="viewport" bind:this={frame} onpointerdown={pan}>
     {#if !error}
       <div class="canvas" style="width: {WIDTH * scale}px; height: {HEIGHT * scale}px">
-        <img class="px" src={asset("townmap")} alt="Unova" style="width: {WIDTH * scale}px" />
+        <img class="px" src={asset("townmap")} alt="Base game map reference" style="width: {WIDTH * scale}px" />
         {#each spots as s (s.zone)}
           <button
             class="spot {s.kind}"
@@ -243,13 +410,50 @@
 
   <aside class="details">
     {#if !selected}
-      <p class="muted pad">Pick a city, route or place on the map.</p>
+      <p class="muted pad">Choose a map slot above to set up a Januz location, then open its map editor. The map below is only a reference.</p>
     {:else}
       <div class="head">
         <h2>{selected.place}</h2>
         <span class="tag">{selected.kind}</span>
         {#if selected.fly}<span class="tag" title="You can fly here">fly spot</span>{/if}
       </div>
+      {#if mapSetup}
+        <section class="window setup">
+          <h3>Januz location setup</h3>
+          <label class="field">
+            <span>Location name</span>
+            <input bind:value={locationName} maxlength="32" placeholder="e.g. Lowell" disabled={readOnly || savingLocation} />
+          </label>
+          <p class="muted small">
+            This changes the game's shared place-name entry. {allZones.filter((z) => z.placeId === mapSetup?.placeId).length}
+            map slot(s) use this name, including connected interiors.
+          </p>
+          <div class="map-size">
+            <strong>{mapSetup.width} × {mapSetup.height} tiles</strong>
+            <span class="muted">Current 3D footprint</span>
+          </div>
+          <div class="field">
+            <span>Map size (32 × 32 tile chunks; matrix limit 30 × 30)</span>
+            <div class="resize-fields">
+              <label><span>Width</span><input type="number" min="1" max="30" bind:value={resizeWidth} disabled={readOnly || resizingMap} /></label>
+              <label><span>Height</span><input type="number" min="1" max="30" bind:value={resizeHeight} disabled={readOnly || resizingMap} /></label>
+            </div>
+          </div>
+          <p class="muted small">New cells copy this map's ground style and start without objects. Each chunk is independent, so painting and building placement stay local. Shrinking is blocked if it would cut off a map event, placed building/object, or the player start position.</p>
+          <div class="row-actions">
+            <button onclick={saveLocationName} disabled={readOnly || savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
+              {savingLocation ? "Saving..." : "Rename shared location"}
+            </button>
+            <button onclick={makeSeparateLocationName} disabled={readOnly || savingLocation || !locationName.trim()}>
+              Make this map its own location
+            </button>
+            <button onclick={resizeMap} disabled={readOnly || resizingMap || savingLocation}>
+              {resizingMap ? "Resizing..." : "Resize 3D map"}
+            </button>
+            <button class="primary" onclick={() => edit(mapSetup!.zone)} disabled={savingLocation || resizingMap}>Open map editor</button>
+          </div>
+        </section>
+      {/if}
       <div class="zones">
         {#each zones as z (z.id)}
           <div class="window zone">
@@ -299,6 +503,20 @@
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
+  }
+  .builder-intro {
+    padding: 0.25rem 1rem 0;
+    margin: 0 auto;
+    width: min(100%, 48rem);
+  }
+  .builder-intro h1 {
+    margin: 0;
+    font-size: 1.15rem;
+  }
+  .builder-intro p {
+    margin: 0.25rem 0 0;
+    color: var(--muted);
+    font-size: 0.85rem;
   }
   .viewport {
     flex: 1;
@@ -386,6 +604,44 @@
   }
   .zone {
     padding: 0.5rem 0.75rem;
+  }
+  .setup {
+    margin: 0.75rem;
+    padding: 0.8rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+  .setup h3 {
+    margin: 0;
+    font-size: 0.95rem;
+  }
+  .setup .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  .map-size {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    padding: 0.45rem 0;
+    border-top: 1px solid var(--outline);
+  }
+  .resize-fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.5rem;
+  }
+  .resize-fields label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+  .row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
   }
   .zone-head {
     display: flex;

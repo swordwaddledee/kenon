@@ -2499,6 +2499,46 @@ async fn zone_map(
 }
 
 #[tauri::command]
+async fn resize_zone(
+    state: State<'_, AppState>,
+    zone: usize,
+    width_chunks: usize,
+    height_chunks: usize,
+) -> Result<u16, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::resize_zone(&bridge, zone, width_chunks, height_chunks)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ensure_private_zone_events(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<bool, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::ensure_private_events(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ensure_private_zone_chunks(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<bool, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::ensure_private_chunks(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_zone_place_name(
+    state: State<'_, AppState>,
+    zone: usize,
+    place_id: u16,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::world::set_place_name(&bridge, zone, place_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn save_event(
     state: State<'_, AppState>,
     zone: usize,
@@ -2630,9 +2670,142 @@ async fn props(
 }
 
 #[tauri::command]
+async fn map_themes(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<Vec<kenon_core::map_assets::MapTheme>, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::themes(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_map_theme(state: State<'_, AppState>, zone: usize, area: u16) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::set_theme(&bridge, zone, area).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_custom_environment(
+    state: State<'_, AppState>,
+    zone: usize,
+    season: usize,
+) -> Result<u16, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::create_custom_environment(&bridge, zone, season)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ground_library(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<Vec<kenon_core::map_assets::GroundAsset>, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::ground_library(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stamp_ground_chunk(
+    state: State<'_, AppState>,
+    zone: usize,
+    target_x: usize,
+    target_z: usize,
+    source_zone: usize,
+    source_x: usize,
+    source_z: usize,
+    season: usize,
+    reserved_matrix_ids: Option<Vec<u16>>,
+) -> Result<kenon_core::zonemap::StampUndo, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::stamp_ground_chunk(
+        &bridge,
+        kenon_core::zonemap::GroundChunkStamp {
+            zone_id: zone,
+            target_x,
+            target_z,
+            source_zone,
+            source_x,
+            source_z,
+            season,
+            reserved_matrix_ids: reserved_matrix_ids.unwrap_or_default(),
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_ground_chunk_pointer(
+    state: State<'_, AppState>,
+    zone: usize,
+    target_x: usize,
+    target_z: usize,
+    expected_chunk: u32,
+    previous_chunk: u32,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::restore_ground_chunk_pointer(
+        &bridge,
+        zone,
+        target_x,
+        target_z,
+        expected_chunk,
+        previous_chunk,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_zone_matrix(
+    state: State<'_, AppState>,
+    zone: usize,
+    matrix: u16,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::set_zone_matrix(&bridge, zone, matrix).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_stamped_matrix(
+    state: State<'_, AppState>,
+    zone: usize,
+    expected_current: u16,
+    previous_matrix: u16,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::restore_stamped_matrix(
+        &bridge,
+        zone,
+        expected_current,
+        previous_matrix,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn prop_models(state: State<'_, AppState>, zone: usize) -> Result<Vec<u16>, String> {
     let bridge = state.need_bridge()?;
     kenon_core::props::prop_models(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn prop_library(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<Vec<kenon_core::props::PropAsset>, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::props::prop_library(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_prop_model(
+    state: State<'_, AppState>,
+    zone: usize,
+    source_area: u16,
+    source_model: u16,
+) -> Result<u16, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::props::import_prop_model(&bridge, zone, source_area, source_model)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2729,9 +2902,16 @@ async fn write_tiles(
     state: State<'_, AppState>,
     zone: usize,
     tiles: Vec<(usize, usize, u16, u16)>,
+    reserved_matrix_ids: Option<Vec<u16>>,
 ) -> Result<(), String> {
     let bridge = state.need_bridge()?;
-    kenon_core::zonemap::write_tiles(&bridge, zone, &tiles).map_err(|e| e.to_string())
+    kenon_core::zonemap::write_tiles_with_reserved_matrices(
+        &bridge,
+        zone,
+        &tiles,
+        reserved_matrix_ids.as_deref().unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3690,6 +3870,18 @@ pub fn run() {
             trainer_locations,
             map_spots,
             map_place,
+            set_zone_place_name,
+            map_themes,
+            set_map_theme,
+            create_custom_environment,
+            ground_library,
+            stamp_ground_chunk,
+            restore_ground_chunk_pointer,
+            set_zone_matrix,
+            restore_stamped_matrix,
+            resize_zone,
+            ensure_private_zone_events,
+            ensure_private_zone_chunks,
             zone_map,
             save_event,
             add_event,
@@ -3703,6 +3895,8 @@ pub fn run() {
             add_trainer_line,
             props,
             prop_models,
+            prop_library,
+            import_prop_model,
             set_prop,
             add_prop,
             remove_prop,

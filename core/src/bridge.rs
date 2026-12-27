@@ -253,6 +253,28 @@ impl Bridge {
         &self.source
     }
 
+    /// Reads a whole NitroFS file through the project's override layer.
+    pub fn read_file(&self, path: &str) -> Result<Vec<u8>, Error> {
+        if let Some(bytes) = self.project.as_ref().and_then(|project| project.file(path)) {
+            return Ok(bytes);
+        }
+        self.source
+            .read(path)
+            .map_err(|error| Error::Missing(format!("{path}: {error}")))
+    }
+
+    /// Writes a whole NitroFS file override into the open project and drops cached listings.
+    pub fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        let project = self.project.as_ref().ok_or_else(|| {
+            Error::BadPath("no project is open: changes need a mod to go in".into())
+        })?;
+        project
+            .write_file(path, bytes)
+            .map_err(|error| Error::Missing(format!("{path}: {error}")))?;
+        self.invalidate();
+        Ok(())
+    }
+
     /// Reads through a project: its overrides win over the game's files.
     pub fn with_project(mut self, project: Option<Arc<Project>>) -> Self {
         self.project = project;
@@ -698,6 +720,19 @@ impl Bridge {
                 }
                 let px = query_number("px").unwrap_or(64).clamp(8, 1024);
                 let image = crate::maprender::render_prop(self, zone, model, px)?;
+                Ok(Asset {
+                    mime: "image/png",
+                    bytes: crate::maprender::encode_png_fast(&image),
+                    origin: None,
+                })
+            }
+            Some("propasset") if parts.len() == 3 => {
+                // A reusable model from any source area, previewed with that
+                // area's own building texture archive.
+                let area = number(1)? as u16;
+                let model = number(2)? as u16;
+                let px = query_number("px").unwrap_or(64).clamp(8, 1024);
+                let image = crate::maprender::render_prop_asset(self, area, model, px)?;
                 Ok(Asset {
                     mime: "image/png",
                     bytes: crate::maprender::encode_png_fast(&image),

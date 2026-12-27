@@ -364,6 +364,29 @@ impl Project {
         }
     }
 
+    /// Writes one whole NitroFS file override in the mod folder.
+    /// Paths are kept relative to the project root; traversal and absolute paths are refused.
+    pub fn write_file(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::path::Component;
+
+        let relative = Path::new(path);
+        if path.is_empty()
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a safe relative NitroFS path",
+            ));
+        }
+        let destination = self.root.join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic(&destination, bytes)
+    }
+
     /// Drops a whole-file override.
     pub fn revert_file(&self, path: &str) -> io::Result<()> {
         let p = self.root.join(path.trim_start_matches('/'));

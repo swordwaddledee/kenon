@@ -59,10 +59,6 @@ const MATRICES: u16 = 9;
 const CHUNKS: u16 = 8;
 const ZONE_HEADERS: u16 = 12;
 const GROUND_TEXTURES: u16 = 14;
-const BUILDINGS_OUTDOOR: u16 = 230;
-const BUILDINGS_INDOOR: u16 = 229;
-const BUILDING_TEXTURES_OUTDOOR: u16 = 177;
-const BUILDING_TEXTURES_INDOOR: u16 = 176;
 const LIGHT_TABLES: u16 = 61;
 const TEXTURE_SRT: u16 = 69;
 const TEXTURE_SWAPS: u16 = 70;
@@ -284,16 +280,21 @@ impl Textures {
     }
 
     fn get(&mut self, name: &str) -> Option<Arc<Tex>> {
-        if let Some(t) = self.cache.get(name) {
+        self.get_with_palette(name, None)
+    }
+
+    fn get_with_palette(&mut self, name: &str, palette: Option<&str>) -> Option<Arc<Tex>> {
+        let key = format!("{name}\0{}", palette.unwrap_or(""));
+        if let Some(t) = self.cache.get(&key) {
             return t.clone();
         }
         let found = g3d::find_tex0(&self.bytes).into_iter().find_map(|block| {
             let tex = g3d::Tex0::parse(block)?;
             let i = tex.textures.iter().position(|t| t.name == name)?;
-            tex.decode(i)
+            tex.decode_with_palette(i, palette)
         });
         let found = found.map(|img| Arc::new(Tex::new(img)));
-        self.cache.insert(name.to_string(), found.clone());
+        self.cache.insert(key, found.clone());
         found
     }
 }
@@ -450,7 +451,10 @@ fn add_model(
 ) {
     for draw in &model.draws {
         let mat = &model.materials[draw.material];
-        let tex = mat.texture.as_deref().and_then(|n| textures.get(n));
+        let tex = mat
+            .texture
+            .as_deref()
+            .and_then(|name| textures.get_with_palette(name, mat.palette.as_deref()));
         let translucent = mat.alpha < 31 || tex.as_ref().is_some_and(|t| t.partial);
         if mat.alpha == 0 {
             continue;
@@ -531,37 +535,22 @@ fn chunk(bytes: &[u8]) -> Option<Chunk<'_>> {
     })
 }
 
-/// The building archive member for an area.
-fn building_member(area: u16, count: usize) -> usize {
-    let m = if area >= 0xD2 {
-        area as usize - 0xD2
-    } else if area >= 2 {
-        (area as usize - 2) / 4
-    } else {
-        0
-    };
-    if m < count {
-        m
-    } else {
-        0
-    }
-}
-
 /// Building models of an area: table id -> model, and their textures.
 struct Buildings {
     models: HashMap<u16, Arc<Model>>,
     textures: Textures,
 }
 
-fn load_buildings(bridge: &Bridge, area: u16, indoor: bool) -> Option<Buildings> {
-    let (arc, tex_arc) = if indoor {
-        (BUILDINGS_INDOOR, BUILDING_TEXTURES_INDOOR)
-    } else {
-        (BUILDINGS_OUTDOOR, BUILDING_TEXTURES_OUTDOOR)
-    };
-    let count = bridge.base_archive(arc).ok()?.len();
-    let index = building_member(area, count);
-    let m = bridge.member(Member { arc, index }).ok()?;
+fn load_buildings(bridge: &Bridge, area: u16) -> Option<Buildings> {
+    // Use the shared project-aware lookup so custom area rows and appended
+    // model/texture archive members resolve exactly as they do in the picker.
+    let location = crate::props::building_location(bridge, area).ok()?;
+    let m = bridge
+        .member(Member {
+            arc: location.model_archive,
+            index: location.model_member,
+        })
+        .ok()?;
     let n = *m.get(2)? as usize / 2;
     let mut models = HashMap::new();
     for i in 0..n {
@@ -574,8 +563,8 @@ fn load_buildings(bridge: &Bridge, area: u16, indoor: bool) -> Option<Buildings>
     }
     let textures = bridge
         .member(Member {
-            arc: tex_arc,
-            index,
+            arc: location.texture_archive,
+            index: location.texture_member,
         })
         .unwrap_or_default();
     Some(Buildings {
@@ -949,10 +938,7 @@ const AUTO_CUT_TILES: f32 = 6.0;
 /// All triangles of a zone in world units, x east and z south from the
 /// zone's origin corner (tile (0, 0) starts at the origin).
 fn build_scene(bridge: &Bridge, c: &Cells, key: &SceneKey) -> Result<Scene, Error> {
-    let area_file = bridge
-        .source()
-        .read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let area_file = bridge.read_file("a/0/1/3")?;
     // Four seasonal variants of each area.
     let index = if (2..0xD2).contains(&c.area) {
         c.area as usize + key.season as usize % 4
@@ -964,7 +950,6 @@ fn build_scene(bridge: &Bridge, c: &Cells, key: &SceneKey) -> Result<Scene, Erro
         .get(index * 10..index * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {index}")))?;
     let tex_set = rd16(rec, 2).unwrap_or(0) as usize;
-    let indoor = rec[6] != 0;
     let member = |arc: u16, index: u8| {
         (index != 0xFF)
             .then(|| {
@@ -996,7 +981,7 @@ fn build_scene(bridge: &Bridge, c: &Cells, key: &SceneKey) -> Result<Scene, Erro
             .unwrap_or_default(),
     );
     let mut buildings = if key.buildings {
-        load_buildings(bridge, c.area, indoor)
+        load_buildings(bridge, c.area)
     } else {
         None
     };
@@ -2539,20 +2524,23 @@ fn prop_scene(bridge: &Bridge, zone: usize, model: u16) -> Result<PropScene, Err
     })?;
     let area =
         rd16(&headers, zone * 48 + 2).ok_or_else(|| Error::Missing(format!("zone {zone}")))?;
-    let area_file = bridge
-        .source()
-        .read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    prop_scene_area(bridge, area, model)
+}
+
+/// The same renderer for an asset-library model identified by its source
+/// area, before it has been imported into the destination map's set.
+fn prop_scene_area(bridge: &Bridge, area: u16, model: u16) -> Result<PropScene, Error> {
+    let area_file = bridge.read_file("a/0/1/3")?;
     let rec = area_file
         .get(area as usize * 10..area as usize * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {area}")))?;
-    let mut buildings = load_buildings(bridge, area, rec[6] != 0)
-        .ok_or_else(|| Error::Missing(format!("models of zone {zone}")))?;
+    let mut buildings = load_buildings(bridge, area)
+        .ok_or_else(|| Error::Missing(format!("models of area {area}")))?;
     let m = buildings
         .models
         .get(&model)
         .cloned()
-        .ok_or_else(|| Error::Missing(format!("model {model} in zone {zone}")))?;
+        .ok_or_else(|| Error::Missing(format!("model {model} in area {area}")))?;
     let lights = load_lights(bridge, rec[7], 0, DAY_HOUR);
     let mut polys = Vec::new();
     add_model(
@@ -2565,7 +2553,6 @@ fn prop_scene(bridge: &Bridge, zone: usize, model: u16) -> Result<PropScene, Err
         None,
     );
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    // Solid polygons give the bounds; a model of billboards only uses those.
     for solid in [true, false] {
         for p in polys.iter().filter(|p| p.billboard.is_none() == solid) {
             for v in &p.v {
@@ -2580,7 +2567,6 @@ fn prop_scene(bridge: &Bridge, zone: usize, model: u16) -> Result<PropScene, Err
         }
     }
     if lo[0] > hi[0] {
-        // Nothing to draw: an empty model.
         (lo, hi) = ([0.0; 3], [0.0; 3]);
     }
     Ok(PropScene {
@@ -2623,7 +2609,17 @@ pub fn prop_info(bridge: &Bridge, zone: usize, model: u16) -> Result<PropInfo, E
 /// A square thumbnail of a zone's prop model from the front and a bit
 /// above, lit like day, fitted with a margin, background transparent.
 pub fn render_prop(bridge: &Bridge, zone: usize, model: u16, px: usize) -> Result<Rgba, Error> {
-    let s = prop_scene(bridge, zone, model)?;
+    render_prop_scene(prop_scene(bridge, zone, model)?, px)
+}
+
+/// Render a model from the all-area library. The source area supplies the
+/// model and its matching texture archive, so thumbnails never substitute
+/// textures from the map currently being edited.
+pub fn render_prop_asset(bridge: &Bridge, area: u16, model: u16, px: usize) -> Result<Rgba, Error> {
+    render_prop_scene(prop_scene_area(bridge, area, model)?, px)
+}
+
+fn render_prop_scene(s: PropScene, px: usize) -> Result<Rgba, Error> {
     let px = px.clamp(8, 1024);
     if s.polys.is_empty() {
         return Ok(Rgba::new(px, px));

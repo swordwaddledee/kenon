@@ -32,6 +32,7 @@ pub mod handlers;
 pub mod import;
 pub mod item_heal;
 pub mod machines;
+pub mod map_assets;
 pub mod maprender;
 pub mod min_eidos;
 pub mod move_anims;

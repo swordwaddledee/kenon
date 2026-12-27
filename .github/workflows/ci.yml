@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/januz-region-builder]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -53,3 +54,32 @@ jobs:
 
       - name: Rust tests
         run: cargo test --workspace
+
+      - name: Build Windows desktop application
+        if: runner.os == 'Windows'
+        run: cargo build --release -p kenon
+
+      # A successful compile alone does not prove the WebView starts. Launch
+      # the fresh executable on the Windows runner and make sure startup does
+      # not immediately exit. No ROM is needed for the empty initial state.
+      - name: Smoke-test Windows application startup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE "target\release\kenon.exe"
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Tauri build did not produce the expected executable: $exe"
+          }
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            Start-Sleep -Seconds 8
+            $app.Refresh()
+            if ($app.HasExited) {
+              throw "Kenon exited during startup with code $($app.ExitCode)."
+            }
+            Write-Host "Kenon remained running for 8 seconds after launch."
+          } finally {
+            if (-not $app.HasExited) {
+              Stop-Process -Id $app.Id -Force
+            }
+          }

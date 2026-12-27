@@ -48,6 +48,7 @@
   interface ZoneInfo {
     id: number;
     name: string;
+    area: number;
     encounters: number | null;
     music: number[];
     textBank?: number;
@@ -59,6 +60,43 @@
     terrain: number[];
     flags: number[];
     events: MapEvent[];
+  }
+  interface MapTheme {
+    area: number;
+    name: string;
+    textureSet: number;
+    modelSet: number;
+    indoor: boolean;
+    compatible: boolean;
+    reason: string | null;
+  }
+  interface PropAsset {
+    sourceArea: number;
+    model: number;
+    name: string;
+    sourceName: string;
+    environmentArea: number | null;
+    compatible: boolean;
+    importable: boolean;
+    importBlocker: string | null;
+    requiresTextureImport: string[];
+    requiresPaletteImport: string[];
+    missingSourceTextures: string[];
+    missingSourcePalettes: string[];
+    missingTextures: string[];
+  }
+  interface GroundAsset {
+    sourceZone: number;
+    sourceX: number;
+    sourceZ: number;
+    sourceName: string;
+    environmentArea: number | null;
+    compatible: boolean;
+    importable: boolean;
+    importBlocker: string | null;
+    requiresTextureImport: string[];
+    requiresPaletteImport: string[];
+    missingTextures: string[];
   }
   interface MessageRef {
     bank: number;
@@ -125,7 +163,7 @@
   type Pt = { x: number; z: number };
   type Rect = { x: number; z: number; w: number; h: number };
   type Tool = "select" | "paint" | "box" | "fill" | "pick";
-  type Add = "npc" | "bg" | "item" | "warp" | "pos" | "prop";
+  type Add = "npc" | "bg" | "item" | "warp" | "pos" | "prop" | "ground";
   // A placed model: building, tree, sign post... Positions in map tiles.
   interface Prop {
     chunk: number;
@@ -144,11 +182,13 @@
     | { t: "addProp"; chunk: number; index: number }
     | { t: "move"; kind: Kind; index: number; x: number; z: number }
     | { t: "add"; kind: Kind; index: number }
-    | { t: "prop"; chunk: number; index: number; x: number; z: number; y: number; rot: number };
+    | { t: "prop"; chunk: number; index: number; x: number; z: number; y: number; rot: number }
+    | { t: "stamp"; targetX: number; targetZ: number; previousMatrix: number; currentMatrix: number; previousChunk: number; currentChunk: number }
+    | { t: "theme"; previous: number };
 
   const TOOLS: [Tool, string, string][] = [
     ["select", "Select", "V"],
-    ["paint", "Paint", "B"],
+    ["paint", "Collision paint", "B"],
     ["box", "Box", "R"],
     ["fill", "Fill", "G"],
     ["pick", "Pick", "I"],
@@ -160,11 +200,12 @@
     ["warp", "Warp", "A door or map edge that leads to another map"],
     ["pos", "Trigger", "An area that starts something when you step on it"],
     ["prop", "Object", "A building, tree or other model"],
+    ["ground", "Ground stamp", "Copy a complete 32 by 32 3D ground chunk from another map"],
   ];
   const KIND_LABEL: Record<Kind, string> = { npc: "Person", warp: "Warp", pos: "Trigger", bg: "Sign" };
   const HINT: Record<Tool, string> = {
     select: "Click to select. Drag to move. Drag on empty ground to select tiles.",
-    paint: "Click or drag to paint. Right click picks a tile.",
+    paint: "Click or drag to change movement and collision types. Right click picks a tile.",
     box: "Drag a box to fill it.",
     fill: "Click to fill an area of the same tile.",
     pick: "Click a tile to paint with it.",
@@ -226,13 +267,20 @@
   let brush = $state({ terrain: 0, flags: 0 });
   let picked = $state<MapEvent | null>(null);
   let placed = $state<Prop[]>([]);
-  let propModels = $state<number[]>([]);
+  // All-area objects are filtered by exact texture-name dependencies.
+  let propLibrary = $state<PropAsset[]>([]);
+  let groundLibrary = $state<GroundAsset[]>([]);
+  let newGroundKey = $state(-1);
+  let newAssetKey = $state(-1);
+  let mapThemes = $state<MapTheme[]>([]);
+  let themeArea = $state<number | null>(null);
   // Model file name per model id of the zone's area (pc_01, stair_u01...).
   let modelNames = $state<Record<number, string>>({});
   let pickedProp = $state<Prop | null>(null);
   let showProps = $state(false);
-  // The model "Add object" places.
-  let newModel = $state<number | null>(null);
+  // The selected library object is encoded as sourceArea * 65536 + model.
+  // Its model is imported with a free target-area ID before placement.
+
   // Bumped when placed models change, so the picture is drawn again.
   let renderStamp = $state(0);
   // The side panel's tab, per what is selected.
@@ -388,6 +436,12 @@
   // Each distinct frame once; the playing one shows.
   const previewFrames = $derived([...new Set(animSteps.map((s) => s.frame))]);
   let undo = $state<Step[]>([]);
+  function matrixUndoReservations(): number[] {
+    return undo.flatMap((step) => {
+      if (step.t === "stamp" && step.currentMatrix !== step.previousMatrix) return [step.currentMatrix];
+      return [];
+    });
+  }
   let edits = $state<Record<string, number>>({});
   let trainers = $state<Entry[]>([]);
   let items = $state<Entry[]>([]);
@@ -445,6 +499,7 @@
       terrain = next.terrain;
       flags = next.flags;
       map = next;
+      void loadThemes(current, next.zone.area);
       tick++;
       const keep = picked;
       picked = keep ? (map.events.find((e) => e.kind === keep.kind && e.index === keep.index) ?? null) : null;
@@ -457,20 +512,99 @@
     }
   }
 
+  async function loadThemes(zone: number, selectedArea: number) {
+    try {
+      const found = await invoke<MapTheme[]>("map_themes", { zone });
+      if (zone !== current) return;
+      mapThemes = found;
+      themeArea = selectedArea >= 2 && selectedArea < 0xD2
+        ? 2 + Math.floor((selectedArea - 2) / 4) * 4
+        : selectedArea;
+    } catch (err) {
+      if (zone === current) {
+        mapThemes = [];
+        themeArea = selectedArea >= 2 && selectedArea < 0xD2
+        ? 2 + Math.floor((selectedArea - 2) / 4) * 4
+        : selectedArea;
+        error = `Could not load compatible map environments: ${String(err)}`;
+      }
+    }
+  }
+
+  async function changeTheme(area: number) {
+    if (readOnly || busy || area === themeArea) return;
+    const candidate = mapThemes.find((theme) => theme.area === area);
+    if (!candidate?.compatible) return;
+    const before = themeArea;
+    busy = true;
+    error = null;
+    try {
+      await invoke("set_map_theme", { zone: current, area });
+      themeArea = area;
+      renderStamp++;
+      await load();
+      onSaved();
+    } catch (err) {
+      themeArea = before;
+      error = `Environment was not changed: ${String(err)}`;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function createIndependentEnvironment() {
+    if (readOnly || busy || !map) return;
+    const previousArea = map.zone.area;
+    busy = true;
+    error = null;
+    try {
+      const area = await invoke<number>("create_custom_environment", {
+        zone: current,
+        season,
+      });
+      undo = [...undo.slice(-99), { t: "theme", previous: previousArea }];
+      renderStamp++;
+      await load();
+      onSaved();
+      play("decide");
+    } catch (err) {
+      error = `Could not create an independent environment: ${String(err)}`;
+      play("cancel");
+    } finally {
+      busy = false;
+    }
+  }
+
   async function loadProps() {
     const zone = current;
     try {
-      const list = await invoke<Prop[]>("props", { zone });
-      const models = await invoke<number[]>("prop_models", { zone });
-      const names = await invoke<[number, string][]>("prop_model_names", { zone }).catch(() => []);
+      const [list, names, library, grounds] = await Promise.all([
+        invoke<Prop[]>("props", { zone }),
+        invoke<[number, string][]>("prop_model_names", { zone }).catch(() => []),
+        invoke<PropAsset[]>("prop_library", { zone }).catch(() => []),
+        invoke<GroundAsset[]>("ground_library", { zone }).catch(() => []),
+      ]);
       if (zone !== current) return;
       placed = list;
-      propModels = models;
       modelNames = Object.fromEntries(names);
-      if (newModel === null || !propModels.includes(newModel)) newModel = propModels[0] ?? null;
-      loadPropInfo([...list.map((q) => q.model), ...models]);
+      propLibrary = library;
+      groundLibrary = grounds;
+      if (newAssetKey < 0 || !propLibrary.some((p) => p.importable && assetKey(p) === newAssetKey)) {
+        const firstImportable = propLibrary.find((p) => p.importable);
+        newAssetKey = firstImportable ? assetKey(firstImportable) : -1;
+      }
+      const selectedGround = newGroundKey < 0 ? null : groundLibrary[newGroundKey];
+      if (!selectedGround?.importable) {
+        const firstGround = groundLibrary.findIndex((p) => p.importable);
+        newGroundKey = firstGround >= 0 ? firstGround : -1;
+      }
+      loadPropInfo(list.map((q) => q.model));
     } catch {
       placed = [];
+      propLibrary = [];
+      groundLibrary = [];
+      newAssetKey = -1;
+      newGroundKey = -1;
     }
   }
 
@@ -562,13 +696,26 @@
     }
   }
 
+  const canonicalArea = (area: number) =>
+    area >= 2 && area < 0xD2 ? 2 + Math.floor((area - 2) / 4) * 4 : area;
+
   async function addProp(p: Pt) {
-    if (newModel === null) return;
+    if (newAssetKey < 0 || busy) return;
+    const chosen = propLibrary.find((asset) => assetKey(asset) === newAssetKey);
+    if (!chosen?.importable) return;
     busy = true;
+    error = null;
     try {
+      // The core importer copies any missing named textures and palettes into
+      // this map's building bank; the selected environment is left unchanged.
+      const model = await invoke<number>("import_prop_model", {
+        zone: current,
+        sourceArea: chosen.sourceArea,
+        sourceModel: chosen.model,
+      });
       const [chunk, index] = await invoke<[number, number]>("add_prop", {
         zone: current,
-        model: newModel,
+        model,
         x: p.x + 0.5,
         z: p.z + 0.5,
         y: 0,
@@ -579,11 +726,60 @@
       adding = null;
       onSaved();
       renderStamp++;
+      await load();
       await loadProps();
       pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
       picked = null;
     } catch (err) {
       error = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function stampGround(p: Pt) {
+    if (newGroundKey < 0 || !map || busy) return;
+    const source = groundLibrary[newGroundKey];
+    if (!source?.importable) return;
+    const { sourceZone, sourceX, sourceZ } = source;
+    const targetX = Math.floor(p.x / 32);
+    const targetZ = Math.floor(p.z / 32);
+    busy = true;
+    error = null;
+    try {
+      // Import dependencies into seasonal banks, or into a dedicated area's
+      // one fixed bank using the season currently selected in the editor.
+      const previous = await invoke<{
+        previousMatrix: number;
+        currentMatrix: number;
+        previousChunk: number;
+        currentChunk: number;
+      }>("stamp_ground_chunk", {
+        zone: current,
+        targetX,
+        targetZ,
+        sourceZone,
+        sourceX,
+        sourceZ,
+        season,
+        reservedMatrixIds: matrixUndoReservations(),
+      });
+      undo = [...undo.slice(-99), {
+        t: "stamp",
+        targetX,
+        targetZ,
+        ...previous,
+      }];
+      adding = null;
+      picked = null;
+      pickedProp = null;
+      renderStamp++;
+      await load();
+      onSaved();
+      play("decide");
+    } catch (err) {
+      error = String(err);
+      play("cancel");
     } finally {
       busy = false;
     }
@@ -691,7 +887,22 @@
 
   onMount(() => {
     loadIcons();
-    load(false);
+    const start = async () => {
+      try {
+        // Object editing mutates chunk members directly. Detach any chunks
+        // also referenced by another map/cell before exposing edit controls.
+        if (!readOnly) {
+          // Event files can be reused between zones, just like ground chunks.
+          // Detach them before either event records or objects become editable.
+          await invoke<boolean>("ensure_private_zone_events", { zone: current });
+          await invoke<boolean>("ensure_private_zone_chunks", { zone: current });
+        }
+        await load(false);
+      } catch (err) {
+        error = `Could not isolate this map's data before editing: ${String(err)}`;
+      }
+    };
+    void start();
     tableEntries("trainers").then((t) => (trainers = t)).catch(() => {});
     tableEntries("items").then((t) => (items = t)).catch(() => {});
     tableEntries("species").then((t) => (species = t)).catch(() => {});
@@ -856,6 +1067,7 @@
     if (adding) {
       if (!readOnly) {
         if (adding === "prop") addProp(p);
+        else if (adding === "ground") stampGround(p);
         else addEvent(adding, p);
       }
       return;
@@ -1031,7 +1243,7 @@
   async function writeTiles(after: TileWrite[], before: TileWrite[] | null, moves?: [Kind, number, number, number][]) {
     if (before) undo = [...undo.slice(-99), { t: "tiles", before, moves }];
     try {
-      await invoke("write_tiles", { zone: current, tiles: after });
+      await invoke("write_tiles", { zone: current, tiles: after, reservedMatrixIds: matrixUndoReservations() });
       if (moves?.length) {
         const now = moves.map(([kind, index]) => {
           const ev = map!.events.find((e) => e.kind === kind && e.index === index)!;
@@ -1380,11 +1592,10 @@
   async function undoStep() {
     const step = undo.at(-1);
     if (!step || readOnly || !map) return;
-    undo = undo.slice(0, -1);
     try {
       if (step.t === "tiles") {
         setLocal(step.before);
-        await invoke("write_tiles", { zone: current, tiles: step.before });
+        await invoke("write_tiles", { zone: current, tiles: step.before, reservedMatrixIds: matrixUndoReservations() });
         if (step.moves?.length) {
           for (const [kind, index, x, z] of step.moves) {
             const ev = map.events.find((e) => e.kind === kind && e.index === index);
@@ -1393,35 +1604,66 @@
           await invoke("move_events", { zone: current, moves: step.moves });
           stale = true;
         }
+        undo = undo.slice(0, -1);
       } else if (step.t === "delEvent") {
         await invoke("insert_event", { zone: current, kind: step.kind, index: step.index, record: step.record });
+        undo = undo.slice(0, -1);
         await load();
         picked = map?.events.find((e) => e.kind === step.kind && e.index === step.index) ?? null;
       } else if (step.t === "delProp") {
         await invoke("insert_prop", { chunk: step.chunk, index: step.index, record: step.record });
+        undo = undo.slice(0, -1);
         renderStamp++;
         await loadProps();
         pickedProp = placed.find((q) => q.chunk === step.chunk && q.index === step.index) ?? null;
       } else if (step.t === "addProp") {
         await invoke("remove_prop", { chunk: step.chunk, index: step.index });
+        undo = undo.slice(0, -1);
         pickedProp = null;
         renderStamp++;
         await loadProps();
+      } else if (step.t === "stamp") {
+        if (step.currentMatrix !== step.previousMatrix) {
+          await invoke("restore_stamped_matrix", {
+            zone: current,
+            expectedCurrent: step.currentMatrix,
+            previousMatrix: step.previousMatrix,
+          });
+        } else {
+          await invoke("restore_ground_chunk_pointer", {
+            zone: current,
+            targetX: step.targetX,
+            targetZ: step.targetZ,
+            expectedChunk: step.currentChunk,
+            previousChunk: step.previousChunk,
+          });
+        }
+        undo = undo.slice(0, -1);
+        picked = null;
+        pickedProp = null;
+        renderStamp++;
+        await load();
+      } else if (step.t === "theme") {
+        await invoke("set_map_theme", { zone: current, area: step.previous });
+        undo = undo.slice(0, -1);
+        themeArea = canonicalArea(step.previous);
+        renderStamp++;
+        await load();
       } else if (step.t === "prop") {
         const pr = placed.find((q) => q.chunk === step.chunk && q.index === step.index);
-        if (pr) {
-          const [chunk, index] = await invoke<[number, number]>("set_prop", {
-            zone: current,
-            prop: pr,
-            x: step.x,
-            z: step.z,
-            y: step.y,
-            rot: step.rot,
-          });
-          renderStamp++;
-          await loadProps();
-          if (pickedProp) pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
-        }
+        if (!pr) throw new Error("Cannot undo this object edit because the placed object is no longer present.");
+        const [chunk, index] = await invoke<[number, number]>("set_prop", {
+          zone: current,
+          prop: pr,
+          x: step.x,
+          z: step.z,
+          y: step.y,
+          rot: step.rot,
+        });
+        undo = undo.slice(0, -1);
+        renderStamp++;
+        await loadProps();
+        if (pickedProp) pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
       } else if (step.t === "move") {
         const ev = map.events.find((e) => e.kind === step.kind && e.index === step.index);
         if (ev) {
@@ -1429,9 +1671,11 @@
           ev.z = step.z;
         }
         await invoke("move_event", { zone: current, kind: step.kind, index: step.index, x: step.x, z: step.z });
+        undo = undo.slice(0, -1);
         stale = true;
       } else {
         await invoke("remove_event", { zone: current, kind: step.kind, index: step.index });
+        undo = undo.slice(0, -1);
         if (picked?.kind === step.kind && picked.index === step.index) picked = null;
         await load();
       }
@@ -1503,6 +1747,7 @@
     pickedProp = null;
     placed = [];
     scripts = [];
+    newGroundKey = -1;
     adding = null;
     drag = null;
     moving = null;
@@ -1824,7 +2069,37 @@
     ] as [string, MapEvent[]][];
   });
   const painting = $derived(tool !== "select");
-  const objectOptions = $derived(propModels.map((m) => [m, objectName(m)] as [number, string]));
+  const assetKey = (p: PropAsset) => p.sourceArea * 65536 + p.model;
+  const propAssetThumb = (key: number) =>
+    asset(`propasset/${Math.floor(key / 65536)}/${key % 65536}?px=64`);
+  const importableGroundLibrary = $derived(groundLibrary.filter((p) => p.importable));
+  const unavailableGroundLibrary = $derived(groundLibrary.filter((p) => !p.importable));
+  const groundOptions = $derived(importableGroundLibrary.map((p) => [
+    groundLibrary.findIndex((candidate) =>
+      candidate.sourceZone === p.sourceZone &&
+      candidate.sourceX === p.sourceX &&
+      candidate.sourceZ === p.sourceZ
+    ),
+    (() => {
+      const imports = [
+        p.requiresTextureImport.length ? `${p.requiresTextureImport.length} texture(s)` : "",
+        p.requiresPaletteImport.length ? `${p.requiresPaletteImport.length} palette(s)` : "",
+      ].filter(Boolean);
+      return `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}${imports.length ? ` · imports ${imports.join(" + ")}` : ""}`;
+    })(),
+  ] as [number, string]));
+  const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.importable));
+  const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.importable));
+  const objectOptions = $derived(compatiblePropLibrary.map((p) => {
+    const key = assetKey(p);
+    const [label] = objectBase(p.name);
+    const imports = [
+      p.requiresTextureImport.length ? `${p.requiresTextureImport.length} texture(s)` : "",
+      p.requiresPaletteImport.length ? `${p.requiresPaletteImport.length} palette(s)` : "",
+    ].filter(Boolean);
+    const dependencyHint = imports.length ? ` · imports ${imports.join(" + ")}` : "";
+    return [key, `${label || p.name} · ${p.sourceName} (${p.model})${dependencyHint}`] as [number, string];
+  }));
   const tipLeft = $derived(Math.min(mouse.x + 14, (stage?.clientWidth ?? 9999) - 190));
   const stageCursor = $derived(adding ? "copy" : painting ? "crosshair" : "default");
 
@@ -1873,13 +2148,47 @@
 {/if}
 <div class="zone-editor" class:covered={!!scriptOpen}>
   <header class="bar">
-    <button onclick={() => (play("cancel"), onBack())}>World map</button>
+    <button onclick={() => (play("cancel"), onBack())}>Map slots</button>
     <button onclick={zoneScripts}>Scripts</button>
     <h2>{map?.zone.name ?? ""}</h2>
     {#if zones.length > 1}
       <select value={current} onchange={(e) => switchZone(Number((e.currentTarget as HTMLSelectElement).value))} aria-label="Map">
         {#each zones as z}<option value={z.id}>{z.label}</option>{/each}
       </select>
+    {/if}
+    <label class="theme-picker" title="Only environments with matching ground textures and placed-object models can be selected">
+      <span>Environment</span>
+      <select
+        value={themeArea ?? map?.zone.area ?? -1}
+        disabled={readOnly || busy || !mapThemes.length}
+        onchange={(e) => changeTheme(Number((e.currentTarget as HTMLSelectElement).value))}
+        aria-label="Map environment and tileset"
+      >
+        {#if mapThemes.some((theme) => theme.compatible)}
+          <optgroup label="Compatible environments">
+            {#each mapThemes.filter((theme) => theme.compatible) as theme (theme.area)}
+              <option value={theme.area}>{theme.name} · {theme.indoor ? "Indoor" : "Outdoor"} · textures {theme.textureSet}</option>
+            {/each}
+          </optgroup>
+        {/if}
+        {#if mapThemes.some((theme) => !theme.compatible)}
+          <optgroup label="Unavailable: missing dependencies">
+            {#each mapThemes.filter((theme) => !theme.compatible) as theme (theme.area)}
+              <option value={theme.area} disabled title={theme.reason ?? "Missing model or texture dependencies"}>
+                {theme.name} · unavailable
+              </option>
+            {/each}
+          </optgroup>
+        {/if}
+      </select>
+    </label>
+    {#if !readOnly}
+      <button
+        class="quiet"
+        disabled={busy || !map}
+        title="Copy the selected season into an unused, map-specific environment slot. The new environment uses the same textures in every season."
+        onclick={createIndependentEnvironment}
+      >Make independent</button>
     {/if}
     <div class="spacer"></div>
     {#if renderOk}
@@ -1934,10 +2243,64 @@
           </button>
         {/each}
       {/if}
-      {#if adding === "prop" && propModels.length}
-        <h3>Object to place</h3>
-        {#if newModel !== null}
-          <SearchSelect bind:value={newModel} options={objectOptions} icon={propThumb} label="Object to place" />
+      {#if adding === "ground"}
+        <h3>3D ground chunk library</h3>
+        {#if importableGroundLibrary.length}
+          <SearchSelect
+            bind:value={newGroundKey}
+            options={groundOptions}
+            label="Search importable ground chunks"
+          />
+          <p class="muted small">{importableGroundLibrary.length} full 32 × 32 ground chunks can be stamped into this map. Missing textures and exact named material palettes are imported into the current environment's seasonal ground banks; the mesh, UVs, and gameplay tile attributes travel together.</p>
+        {:else}
+          <p class="muted small">No ground chunks have complete, readable source texture banks for import.</p>
+        {/if}
+        {#if unavailableGroundLibrary.length}
+          <details class="asset-availability">
+            <summary>{unavailableGroundLibrary.length} chunks have unresolved source textures</summary>
+            <ul>
+              {#each unavailableGroundLibrary.slice(0, 25) as p (`${p.sourceZone}:${p.sourceX}:${p.sourceZ}`)}
+                <li>
+                  <strong>{p.sourceName} · {p.sourceX}, {p.sourceZ}</strong>
+                  <span class="muted"> · {p.importBlocker ?? "Source texture dependencies are unavailable"}</span>
+                </li>
+              {/each}
+            </ul>
+            {#if unavailableGroundLibrary.length > 25}
+              <p class="muted small">Showing 25 of {unavailableGroundLibrary.length}. These chunks cannot be merged until their source texture/palette dependencies are available.</p>
+            {/if}
+          </details>
+        {/if}
+        <p class="muted small">Click a cell on the map to replace its 32 × 32 chunk. Existing placed objects in that cell are retained. Undo restores the previous map matrix; texture resources imported into the environment remain available for reuse.</p>
+      {/if}
+      {#if adding === "prop"}
+        <h3>Object library</h3>
+        {#if compatiblePropLibrary.length}
+          <SearchSelect
+            bind:value={newAssetKey}
+            options={objectOptions}
+            icon={propAssetThumb}
+            label="Search importable objects"
+          />
+          <p class="muted small">{compatiblePropLibrary.length} models can be imported without changing this map's environment. Missing textures and exact named material palettes are copied into its building texture bank. Imported models receive a new free ID, so existing placements are not redirected.</p>
+        {:else}
+          <p class="muted small">No models have a complete, readable source texture set for import.</p>
+        {/if}
+        {#if unavailablePropLibrary.length}
+          <details class="asset-availability">
+            <summary>{unavailablePropLibrary.length} models have unresolved source textures</summary>
+            <ul>
+              {#each unavailablePropLibrary.slice(0, 30) as p (`${p.sourceArea}:${p.model}`)}
+                <li>
+                  <strong>{p.name || `Model ${p.model}`}</strong>
+                  <span class="muted"> · {p.sourceName} · {p.importBlocker ?? "Source texture dependencies are unavailable"}</span>
+                </li>
+              {/each}
+            </ul>
+            {#if unavailablePropLibrary.length > 30}
+              <p class="muted small">Showing 30 of {unavailablePropLibrary.length}. These models cannot be merged until their source bank dependencies are resolved.</p>
+            {/if}
+          </details>
         {/if}
       {/if}
       {#if painting}
@@ -1975,6 +2338,9 @@
         </div>
       {/if}
       <p class="muted small tool-hint">{hint}</p>
+      {#if tool === "paint" || tool === "box" || tool === "fill"}
+        <p class="muted small tool-hint">This edits gameplay tile attributes. It does not reshape or repaint the 3D ground mesh.</p>
+      {/if}
     </aside>
 
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -2078,7 +2444,14 @@
           {#if boxing}
             <div class="sel box" style="left: {boxing.x * scale}px; top: {boxing.z * scale}px; width: {boxing.w * scale}px; height: {boxing.h * scale}px"></div>
           {/if}
-          {#if hover && (painting || adding)}
+          {#if hover && adding === "ground" && map}
+            {@const chunkX = Math.floor(hover.x / 32) * 32}
+            {@const chunkZ = Math.floor(hover.z / 32) * 32}
+            <div
+              class="cursor ground-cursor"
+              style="left: {chunkX * scale}px; top: {chunkZ * scale}px; width: {Math.min(32, map.width - chunkX) * scale}px; height: {Math.min(32, map.height - chunkZ) * scale}px"
+            ></div>
+          {:else if hover && (painting || adding)}
             <div class="cursor" style="left: {hover.x * scale}px; top: {hover.z * scale}px; width: {scale}px; height: {scale}px"></div>
           {/if}
         </div>
@@ -2722,6 +3095,16 @@
   .bar button {
     padding: 0.2rem 0.7rem;
   }
+  .theme-picker {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--muted);
+    font-size: 0.78rem;
+  }
+  .theme-picker select {
+    max-width: 17rem;
+  }
   .bar select {
     max-width: 14rem;
   }
@@ -3059,6 +3442,26 @@
   .tool-hint {
     margin: 0.5rem 0 0;
   }
+  .asset-availability {
+    font-size: 0.78rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .asset-availability summary {
+    cursor: pointer;
+    color: var(--muted);
+  }
+  .asset-availability ul {
+    list-style: none;
+    margin: 0.4rem 0;
+    padding: 0;
+    max-height: 12rem;
+    overflow: auto;
+  }
+  .asset-availability li {
+    padding: 0.2rem 0;
+    border-bottom: 1px solid var(--outline);
+  }
   .kind:hover,
   .sprite-pick:hover {
     background: color-mix(in srgb, var(--gold) 20%, transparent);
@@ -3154,6 +3557,10 @@
     pointer-events: none;
     border: 2px solid var(--gold);
     z-index: 2;
+  }
+  .ground-cursor {
+    border-style: dashed;
+    background: color-mix(in srgb, var(--gold) 14%, transparent);
   }
   .tip {
     position: absolute;
