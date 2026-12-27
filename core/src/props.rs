@@ -348,6 +348,8 @@ pub struct PropAsset {
     pub model: u16,
     pub name: String,
     pub source_name: String,
+    /// An existing environment which supports the current map and this model.
+    pub environment_area: Option<u16>,
     pub compatible: bool,
     pub missing_textures: Vec<String>,
 }
@@ -445,8 +447,29 @@ pub fn prop_library(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Erro
 
 fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Error> {
     let target_area = area_for_zone(bridge, zone)?;
-    let target = building_location(bridge, target_area)?;
-    let available = texture_names(bridge, target.texture_archive, target.texture_member)?;
+    let current_target = building_location(bridge, target_area)?;
+    let current_textures = texture_names(
+        bridge,
+        current_target.texture_archive,
+        current_target.texture_member,
+    )?;
+    let candidate_themes: Vec<crate::map_assets::MapTheme> =
+        crate::map_assets::themes(bridge, zone)?
+            .into_iter()
+            .filter(|theme| theme.compatible)
+            .collect();
+    let preferred_area = crate::map_assets::canonical_area(target_area);
+    let mut target_textures_by_area = Vec::new();
+    for theme in &candidate_themes {
+        let location = building_location(bridge, theme.area)?;
+        if let Ok(available) = texture_names(
+            bridge,
+            location.texture_archive,
+            location.texture_member,
+        ) {
+            target_textures_by_area.push((theme.area, available));
+        }
+    }
     let area_file = bridge.source().read("a/0/1/3")
         .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
     let area_count = area_file.len() / 10;
@@ -472,19 +495,36 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
         let Ok(set) = bridge.member(Member { arc: location.model_archive, index: location.model_member }) else { continue };
         let source_name = names_by_area.get(&area).cloned().unwrap_or_else(|| format!("Area {area}"));
         for model in model_records(&set) {
-            let mut missing_textures: Vec<String> = model.textures.iter()
-                .filter(|name| !available.contains(*name))
-                .cloned()
-                .collect();
-            missing_textures.sort();
-            missing_textures.dedup();
+            let missing_current: Vec<String> = {
+                let mut missing: Vec<String> = model.textures.iter()
+                    .filter(|name| !current_textures.contains(*name))
+                    .cloned()
+                    .collect();
+                missing.sort();
+                missing.dedup();
+                missing
+            };
+            let mut environment_area = None;
+            for (candidate_area, available) in &target_textures_by_area {
+                if model.textures.iter().all(|name| available.contains(name)) {
+                    environment_area = Some(*candidate_area);
+                    if *candidate_area == preferred_area {
+                        break;
+                    }
+                }
+            }
             out.push(PropAsset {
                 source_area: area,
                 model: model.id,
                 name: model.name,
                 source_name: source_name.clone(),
-                compatible: missing_textures.is_empty(),
-                missing_textures,
+                environment_area,
+                compatible: environment_area.is_some(),
+                missing_textures: if environment_area.is_some() {
+                    Vec::new()
+                } else {
+                    missing_current
+                },
             });
         }
     }
