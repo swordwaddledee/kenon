@@ -1038,3 +1038,44 @@ pub fn diff_events(base: &[u8], current: &[u8]) -> Vec<(String, String, String)>
     }
     out
 }
+
+
+#[cfg(test)]
+mod ground_stamp_tests {
+    use super::*;
+
+    fn stub_chunk(objects: &[u8], trailing: &[u8]) -> Vec<u8> {
+        let start = 16usize;
+        let end = start + objects.len();
+        let mut bytes = vec![0u8; end + trailing.len()];
+        bytes[..2].copy_from_slice(b"WB");
+        bytes[2..4].copy_from_slice(&2u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&12u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(start as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&(end as u32).to_le_bytes());
+        bytes[start..end].copy_from_slice(objects);
+        bytes[end..].copy_from_slice(trailing);
+        bytes
+    }
+
+    #[test]
+    fn ground_stamp_keeps_destination_objects_and_source_tail() {
+        let ground = stub_chunk(&0u32.to_le_bytes(), &[0xAA, 0xBB]);
+        let mut destination_objects = Vec::new();
+        destination_objects.extend_from_slice(&1u32.to_le_bytes());
+        destination_objects.extend_from_slice(&(0u8..16).collect::<Vec<_>>());
+        let destination = stub_chunk(&destination_objects, &[]);
+        let stamped = ground_with_destination_objects(&ground, &destination).unwrap();
+
+        assert_eq!(rd32(&stamped, 12), Some(36));
+        assert_eq!(rd32(&stamped, 16), Some(1));
+        assert_eq!(&stamped[20..36], &(0u8..16).collect::<Vec<_>>());
+        assert_eq!(&stamped[36..], &[0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn ground_stamp_rejects_truncated_object_sections() {
+        let broken = [b'W', b'B', 2, 0, 12, 0, 0, 0, 16, 0, 0, 0, 15, 0, 0, 0];
+        assert!(chunk_object_span(&broken).is_err());
+    }
+}
