@@ -1100,17 +1100,16 @@ fn restore_chunk_pointer_bytes(
                 .ok_or_else(|| Error::Format("map matrix pointer offset overflows".into()))?,
         )
         .ok_or_else(|| Error::Format("map matrix pointer offset overflows".into()))?;
-    let slot = matrix_bytes
-        .get_mut(at..at + 4)
+    let current = rd32(matrix_bytes, at)
         .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
-    let current = u32::from_le_bytes(slot.try_into().map_err(|_| {
-        Error::Format("map matrix chunk pointer is truncated".into())
-    })?);
     if current != expected_chunk {
         return Err(Error::BadPath(
             "cannot undo ground stamp because its destination cell has changed".into(),
         ));
     }
+    let slot = matrix_bytes
+        .get_mut(at..at + 4)
+        .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
     slot.copy_from_slice(&previous_chunk.to_le_bytes());
     Ok(())
 }
