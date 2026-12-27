@@ -159,6 +159,8 @@
     play("decide");
     selected = spot;
     zones = [];
+    mapSetup = null;
+    locationName = "";
     placeError = null;
     loadingPlace = true;
     try {
