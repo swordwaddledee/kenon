@@ -82,11 +82,7 @@ fn ground_materials(bridge: &Bridge, zone: usize) -> Result<HashSet<String>, Err
     Ok(names)
 }
 
-fn seasonal_texture_sets(bridge: &Bridge, zone: usize) -> Result<Vec<usize>, Error> {
-    let zones = world::zones(bridge)?;
-    let area = zones.get(zone)
-        .ok_or_else(|| Error::Missing(format!("zone {zone}")))?
-        .area;
+fn seasonal_texture_sets_for_area(bridge: &Bridge, area: u16) -> Result<Vec<usize>, Error> {
     let area_file = bridge.source().read("a/0/1/3")
         .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
     let areas: Vec<u16> = if (2..AREA_SEASON_END).contains(&area) {
@@ -104,6 +100,32 @@ fn seasonal_texture_sets(bridge: &Bridge, zone: usize) -> Result<Vec<usize>, Err
     Ok(sets)
 }
 
+fn seasonal_texture_sets(bridge: &Bridge, zone: usize) -> Result<Vec<usize>, Error> {
+    let zones = world::zones(bridge)?;
+    let area = zones.get(zone)
+        .ok_or_else(|| Error::Missing(format!("zone {zone}")))?
+        .area;
+    seasonal_texture_sets_for_area(bridge, area)
+}
+
+fn ground_chunk_missing_for_area(
+    bridge: &Bridge,
+    area: u16,
+    source_chunk: usize,
+) -> Result<Vec<String>, Error> {
+    let required = ground_chunk_materials(bridge, source_chunk)?;
+    let mut missing = BTreeSet::new();
+    for texture_set in seasonal_texture_sets_for_area(bridge, area)? {
+        let available = texture_names(bridge, texture_set)?;
+        for name in &required {
+            if !available.contains(name) {
+                missing.insert(name.clone());
+            }
+        }
+    }
+    Ok(missing.into_iter().collect())
+}
+
 /// A 32 by 32 ground mesh and tile-attribute chunk found in another map.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +134,8 @@ pub struct GroundAsset {
     pub source_x: usize,
     pub source_z: usize,
     pub source_name: String,
+    /// An existing environment which supports the current map and this chunk.
+    pub environment_area: Option<u16>,
     pub compatible: bool,
     pub missing_textures: Vec<String>,
 }
@@ -123,17 +147,11 @@ pub fn ground_chunk_compatibility(
     target_zone: usize,
     source_chunk: usize,
 ) -> Result<Vec<String>, Error> {
-    let required = ground_chunk_materials(bridge, source_chunk)?;
-    let mut missing = BTreeSet::new();
-    for texture_set in seasonal_texture_sets(bridge, target_zone)? {
-        let available = texture_names(bridge, texture_set)?;
-        for name in &required {
-            if !available.contains(name) {
-                missing.insert(name.clone());
-            }
-        }
-    }
-    Ok(missing.into_iter().collect())
+    let zones = world::zones(bridge)?;
+    let area = zones.get(target_zone)
+        .ok_or_else(|| Error::Missing(format!("zone {target_zone}")))?
+        .area;
+    ground_chunk_missing_for_area(bridge, area, source_chunk)
 }
 
 /// Every reusable full-size ground chunk in the ROM. Incompatible entries
@@ -147,6 +165,16 @@ pub fn ground_library(bridge: &Bridge, target_zone: usize) -> Result<Vec<GroundA
 
 fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<GroundAsset>, Error> {
     let zones = world::zones(bridge)?;
+    let current_area = zones.get(target_zone)
+        .ok_or_else(|| Error::Missing(format!("zone {target_zone}")))?
+        .area;
+    // Theme candidates have already passed the current map's own ground and
+    // placed-model checks. A chunk may therefore become available by
+    // selecting another complete built-in environment.
+    let candidate_themes: Vec<MapTheme> = themes(bridge, target_zone)?
+        .into_iter()
+        .filter(|theme| theme.compatible)
+        .collect();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for source in zones.iter() {
@@ -160,13 +188,31 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
             if width != 32 || height != 32 {
                 continue;
             }
-            let Ok(missing_textures) = ground_chunk_compatibility(bridge, target_zone, chunk_id) else { continue };
+            let preferred_area = canonical_area(current_area);
+            let mut matching_area = None;
+            for theme in &candidate_themes {
+                if ground_chunk_missing_for_area(bridge, theme.area, chunk_id)
+                    .is_ok_and(|missing| missing.is_empty())
+                {
+                    matching_area = Some(theme.area);
+                    if theme.area == preferred_area {
+                        break;
+                    }
+                }
+            }
+            let missing_textures = if matching_area.is_some() {
+                Vec::new()
+            } else {
+                ground_chunk_missing_for_area(bridge, current_area, chunk_id)
+                    .unwrap_or_default()
+            };
             out.push(GroundAsset {
                 source_zone: source.id,
                 source_x: x,
                 source_z: z,
                 source_name: source.name.clone(),
-                compatible: missing_textures.is_empty(),
+                environment_area: matching_area,
+                compatible: matching_area.is_some(),
                 missing_textures,
             });
         }
