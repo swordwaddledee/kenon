@@ -242,7 +242,6 @@
   let brush = $state({ terrain: 0, flags: 0 });
   let picked = $state<MapEvent | null>(null);
   let placed = $state<Prop[]>([]);
-  let propModels = $state<number[]>([]);
   // All-area objects are filtered by exact texture-name dependencies.
   let propLibrary = $state<PropAsset[]>([]);
   let newAssetKey = $state<number | null>(null);
@@ -519,23 +518,23 @@
   async function loadProps() {
     const zone = current;
     try {
-      const [list, models, names, library] = await Promise.all([
+      const [list, names, library] = await Promise.all([
         invoke<Prop[]>("props", { zone }),
-        invoke<number[]>("prop_models", { zone }),
         invoke<[number, string][]>("prop_model_names", { zone }).catch(() => []),
         invoke<PropAsset[]>("prop_library", { zone }).catch(() => []),
       ]);
       if (zone !== current) return;
       placed = list;
-      propModels = models;
       modelNames = Object.fromEntries(names);
       propLibrary = library;
       if (newAssetKey === null || !propLibrary.some((p) => assetKey(p) === newAssetKey)) {
         newAssetKey = propLibrary.length ? assetKey(propLibrary[0]) : null;
       }
-      loadPropInfo([...list.map((q) => q.model), ...models]);
+      loadPropInfo(list.map((q) => q.model));
     } catch {
       placed = [];
+      propLibrary = [];
+      newAssetKey = null;
     }
   }
 
