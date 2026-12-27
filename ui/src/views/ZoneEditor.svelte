@@ -78,6 +78,14 @@
     compatible: boolean;
     missingTextures: string[];
   }
+  interface GroundAsset {
+    sourceZone: number;
+    sourceX: number;
+    sourceZ: number;
+    sourceName: string;
+    compatible: boolean;
+    missingTextures: string[];
+  }
   interface MessageRef {
     bank: number;
     id: number;
@@ -143,7 +151,7 @@
   type Pt = { x: number; z: number };
   type Rect = { x: number; z: number; w: number; h: number };
   type Tool = "select" | "paint" | "box" | "fill" | "pick";
-  type Add = "npc" | "bg" | "item" | "warp" | "pos" | "prop";
+  type Add = "npc" | "bg" | "item" | "warp" | "pos" | "prop" | "ground";
   // A placed model: building, tree, sign post... Positions in map tiles.
   interface Prop {
     chunk: number;
@@ -162,7 +170,8 @@
     | { t: "addProp"; chunk: number; index: number }
     | { t: "move"; kind: Kind; index: number; x: number; z: number }
     | { t: "add"; kind: Kind; index: number }
-    | { t: "prop"; chunk: number; index: number; x: number; z: number; y: number; rot: number };
+    | { t: "prop"; chunk: number; index: number; x: number; z: number; y: number; rot: number }
+    | { t: "matrix"; previous: number };
 
   const TOOLS: [Tool, string, string][] = [
     ["select", "Select", "V"],
@@ -178,6 +187,7 @@
     ["warp", "Warp", "A door or map edge that leads to another map"],
     ["pos", "Trigger", "An area that starts something when you step on it"],
     ["prop", "Object", "A building, tree or other model"],
+    ["ground", "Ground stamp", "Copy a complete 32 by 32 3D ground chunk from another map"],
   ];
   const KIND_LABEL: Record<Kind, string> = { npc: "Person", warp: "Warp", pos: "Trigger", bg: "Sign" };
   const HINT: Record<Tool, string> = {
@@ -246,6 +256,8 @@
   let placed = $state<Prop[]>([]);
   // All-area objects are filtered by exact texture-name dependencies.
   let propLibrary = $state<PropAsset[]>([]);
+  let groundLibrary = $state<GroundAsset[]>([]);
+  let newGroundKey = $state<number | null>(null);
   let newAssetKey = $state<number | null>(null);
   let mapThemes = $state<MapTheme[]>([]);
   let themeArea = $state<number | null>(null);
@@ -520,24 +532,32 @@
   async function loadProps() {
     const zone = current;
     try {
-      const [list, names, library] = await Promise.all([
+      const [list, names, library, grounds] = await Promise.all([
         invoke<Prop[]>("props", { zone }),
         invoke<[number, string][]>("prop_model_names", { zone }).catch(() => []),
         invoke<PropAsset[]>("prop_library", { zone }).catch(() => []),
+        invoke<GroundAsset[]>("ground_library", { zone }).catch(() => []),
       ]);
       if (zone !== current) return;
       placed = list;
       modelNames = Object.fromEntries(names);
       propLibrary = library;
+      groundLibrary = grounds;
       if (newAssetKey === null || !propLibrary.some((p) => p.compatible && assetKey(p) === newAssetKey)) {
         const firstCompatible = propLibrary.find((p) => p.compatible);
         newAssetKey = firstCompatible ? assetKey(firstCompatible) : null;
+      }
+      if (newGroundKey === null || !groundLibrary.some((p) => p.compatible && groundAssetKey(p) === newGroundKey)) {
+        const firstGround = groundLibrary.find((p) => p.compatible);
+        newGroundKey = firstGround ? groundAssetKey(firstGround) : null;
       }
       loadPropInfo(list.map((q) => q.model));
     } catch {
       placed = [];
       propLibrary = [];
+      groundLibrary = [];
       newAssetKey = null;
+      newGroundKey = null;
     }
   }
 
@@ -658,6 +678,41 @@
       picked = null;
     } catch (err) {
       error = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function stampGround(p: Pt) {
+    if (newGroundKey === null || !map) return;
+    const sourceZone = Math.floor(newGroundKey / 65536);
+    const local = newGroundKey % 65536;
+    const sourceX = Math.floor(local / 256);
+    const sourceZ = local % 256;
+    const targetX = Math.floor(p.x / 32);
+    const targetZ = Math.floor(p.z / 32);
+    busy = true;
+    error = null;
+    try {
+      const previous = await invoke<number>("stamp_ground_chunk", {
+        zone: current,
+        targetX,
+        targetZ,
+        sourceZone,
+        sourceX,
+        sourceZ,
+      });
+      undo = [...undo.slice(-99), { t: "matrix", previous }];
+      adding = null;
+      picked = null;
+      pickedProp = null;
+      renderStamp++;
+      await load();
+      onSaved();
+      play("decide");
+    } catch (err) {
+      error = String(err);
+      play("cancel");
     } finally {
       busy = false;
     }
@@ -930,6 +985,7 @@
     if (adding) {
       if (!readOnly) {
         if (adding === "prop") addProp(p);
+        else if (adding === "ground") stampGround(p);
         else addEvent(adding, p);
       }
       return;
@@ -1481,6 +1537,12 @@
         pickedProp = null;
         renderStamp++;
         await loadProps();
+      } else if (step.t === "matrix") {
+        await invoke("set_zone_matrix", { zone: current, matrix: step.previous });
+        picked = null;
+        pickedProp = null;
+        renderStamp++;
+        await load();
       } else if (step.t === "prop") {
         const pr = placed.find((q) => q.chunk === step.chunk && q.index === step.index);
         if (pr) {
@@ -1899,8 +1961,17 @@
   });
   const painting = $derived(tool !== "select");
   const assetKey = (p: PropAsset) => p.sourceArea * 65536 + p.model;
+  const groundAssetKey = (p: GroundAsset) => p.sourceZone * 65536 + p.sourceX * 256 + p.sourceZ;
   const propAssetThumb = (key: number) =>
     asset(`propasset/${Math.floor(key / 65536)}/${key % 65536}?px=64`);
+  const groundAssetThumb = (key: number) =>
+    asset(`maprender/${Math.floor(key / 65536)}?px=2`);
+  const compatibleGroundLibrary = $derived(groundLibrary.filter((p) => p.compatible));
+  const unavailableGroundLibrary = $derived(groundLibrary.filter((p) => !p.compatible));
+  const groundOptions = $derived(compatibleGroundLibrary.map((p) => [
+    groundAssetKey(p),
+    `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}`,
+  ] as [number, string]));
   const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.compatible));
   const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.compatible));
   const objectOptions = $derived(compatiblePropLibrary.map((p) => {
@@ -2042,6 +2113,37 @@
             <i class="dot {a}"></i>{label}
           </button>
         {/each}
+      {/if}
+      {#if adding === "ground"}
+        <h3>3D ground chunk library</h3>
+        {#if compatibleGroundLibrary.length}
+          <SearchSelect
+            bind:value={newGroundKey}
+            options={groundOptions}
+            icon={groundAssetThumb}
+            label="Search compatible ground chunks"
+          />
+          <p class="muted small">{compatibleGroundLibrary.length} full 32 × 32 ground chunks can be stamped into this map. The source mesh, texture UVs, and gameplay tile attributes travel together.</p>
+        {:else}
+          <p class="muted small">No ground chunks currently match this environment across all seasons.</p>
+        {/if}
+        {#if unavailableGroundLibrary.length}
+          <details class="asset-availability">
+            <summary>{unavailableGroundLibrary.length} other chunks need different textures</summary>
+            <ul>
+              {#each unavailableGroundLibrary.slice(0, 25) as p (`${p.sourceZone}:${p.sourceX}:${p.sourceZ}`)}
+                <li>
+                  <strong>{p.sourceName} · {p.sourceX}, {p.sourceZ}</strong>
+                  <span class="muted"> · missing {p.missingTextures.slice(0, 3).join(", ")}{p.missingTextures.length > 3 ? "…" : ""}</span>
+                </li>
+              {/each}
+            </ul>
+            {#if unavailableGroundLibrary.length > 25}
+              <p class="muted small">Showing 25 of {unavailableGroundLibrary.length}. Selecting another compatible environment may unlock more chunks.</p>
+            {/if}
+          </details>
+        {/if}
+        <p class="muted small">Click a cell on the map to replace its 32 × 32 chunk. Existing placed objects in that cell are retained. Undo restores the previous map matrix.</p>
       {/if}
       {#if adding === "prop"}
         <h3>Object library</h3>
