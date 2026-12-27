@@ -236,6 +236,20 @@ fn area_names(zones: &[world::Zone]) -> HashMap<u16, Vec<String>> {
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seasonal_areas_collapse_to_their_four_record_base() {
+        assert_eq!(canonical_area(2), 2);
+        assert_eq!(canonical_area(5), 2);
+        assert_eq!(canonical_area(6), 6);
+        assert_eq!(canonical_area(209), 206);
+        assert_eq!(canonical_area(210), 210);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapTheme {
