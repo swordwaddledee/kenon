@@ -44,6 +44,8 @@ pub struct Zone {
     /// The map's own name: "Castelia City, Pokémon Center".
     pub name: String,
     pub place_id: u16,
+    /// Area record selecting the ground textures, light and building set.
+    pub area: u16,
     pub matrix: u16,
     pub event_data: u16,
     /// The wild encounter table (a/1/2/6 member), when the zone has one.
@@ -118,6 +120,7 @@ pub fn zones(bridge: &Bridge) -> Result<Arc<Vec<Zone>>, Error> {
                     name: map_name(id, &place),
                     place,
                     place_id: place_id as u16,
+                    area: rd16(r, 0x02).unwrap_or(0),
                     matrix: rd16(r, 0x04).unwrap_or(0),
                     event_data: rd16(r, 0x16).unwrap_or(0),
                     encounters,
