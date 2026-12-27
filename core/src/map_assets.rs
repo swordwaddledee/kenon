@@ -58,16 +58,19 @@ fn texture_names(bridge: &Bridge, set: usize) -> Result<HashSet<String>, Error> 
 
 /// Texture names referenced by the current zone's ground chunk models.
 fn ground_chunk_materials(bridge: &Bridge, chunk_id: usize) -> Result<HashSet<String>, Error> {
-    let bytes = bridge.member(Member { arc: CHUNKS, index: chunk_id })?;
-    let model_at = rd32(&bytes, 4)
-        .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has no model offset")))?
-        as usize;
-    let model_bytes = bytes
-        .get(model_at..)
-        .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid model offset")))?;
-    let model = nsbmd::parse(model_bytes)
-        .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
-    Ok(model.materials.into_iter().filter_map(|m| m.texture).collect())
+    let key = format!("map-asset-ground-materials/{chunk_id}");
+    bridge.cached(&key, || {
+        let bytes = bridge.member(Member { arc: CHUNKS, index: chunk_id })?;
+        let model_at = rd32(&bytes, 4)
+            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has no model offset")))?
+            as usize;
+        let model_bytes = bytes
+            .get(model_at..)
+            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid model offset")))?;
+        let model = nsbmd::parse(model_bytes)
+            .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
+        Ok(model.materials.into_iter().filter_map(|m| m.texture).collect())
+    }).map(|names| names.as_ref().clone())
 }
 
 /// Texture names required by every chunk in the selected map.
@@ -147,16 +150,17 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for source in zones.iter() {
-        for (x, z, chunk_id) in zonemap::zone_chunks(bridge, source.id)? {
+        let Ok(chunks) = zonemap::zone_chunks(bridge, source.id) else { continue };
+        for (x, z, chunk_id) in chunks {
             if !seen.insert((source.id, x, z)) {
                 continue;
             }
-            let bytes = bridge.member(Member { arc: CHUNKS, index: chunk_id })?;
+            let Ok(bytes) = bridge.member(Member { arc: CHUNKS, index: chunk_id }) else { continue };
             let Some((_, width, height)) = zonemap::chunk_grid(&bytes) else { continue };
             if width != 32 || height != 32 {
                 continue;
             }
-            let missing_textures = ground_chunk_compatibility(bridge, target_zone, chunk_id)?;
+            let Ok(missing_textures) = ground_chunk_compatibility(bridge, target_zone, chunk_id) else { continue };
             out.push(GroundAsset {
                 source_zone: source.id,
                 source_x: x,
