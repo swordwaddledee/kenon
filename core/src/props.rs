@@ -348,6 +348,8 @@ pub struct PropAsset {
     pub model: u16,
     pub name: String,
     pub source_name: String,
+    pub compatible: bool,
+    pub missing_textures: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +458,8 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
     }
 
     let mut areas = std::collections::BTreeSet::new();
+    areas.insert(0u16);
+    areas.insert(1u16);
     for area in (2..0xD2).step_by(4) { areas.insert(area); }
     for area in 0xD2..area_count { areas.insert(area as u16); }
     areas.insert(if (2..0xD2).contains(&target_area) {
@@ -468,14 +472,20 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
         let Ok(set) = bridge.member(Member { arc: location.model_archive, index: location.model_member }) else { continue };
         let source_name = names_by_area.get(&area).cloned().unwrap_or_else(|| format!("Area {area}"));
         for model in model_records(&set) {
-            if model.textures.iter().all(|name| available.contains(name)) {
-                out.push(PropAsset {
-                    source_area: area,
-                    model: model.id,
-                    name: model.name,
-                    source_name: source_name.clone(),
-                });
-            }
+            let mut missing_textures: Vec<String> = model.textures.iter()
+                .filter(|name| !available.contains(*name))
+                .cloned()
+                .collect();
+            missing_textures.sort();
+            missing_textures.dedup();
+            out.push(PropAsset {
+                source_area: area,
+                model: model.id,
+                name: model.name,
+                source_name: source_name.clone(),
+                compatible: missing_textures.is_empty(),
+                missing_textures,
+            });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source_area.cmp(&b.source_area)).then_with(|| a.model.cmp(&b.model)));
