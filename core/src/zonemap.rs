@@ -1100,6 +1100,9 @@ fn restore_chunk_pointer_bytes(
                 .ok_or_else(|| Error::Format("map matrix pointer offset overflows".into()))?,
         )
         .ok_or_else(|| Error::Format("map matrix pointer offset overflows".into()))?;
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| Error::Format("map matrix pointer offset overflows".into()))?;
     let current = rd32(matrix_bytes, at)
         .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
     if current != expected_chunk {
@@ -1108,7 +1111,7 @@ fn restore_chunk_pointer_bytes(
         ));
     }
     let slot = matrix_bytes
-        .get_mut(at..at + 4)
+        .get_mut(at..end)
         .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
     slot.copy_from_slice(&previous_chunk.to_le_bytes());
     Ok(())
