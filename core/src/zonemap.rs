@@ -313,10 +313,11 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
         .get(zone_id)
         .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
     let old_matrix = matrix(bridge, zone.matrix)?;
-    let old_matrix_bytes = bridge.member(Member {
+    let old_matrix_member = Member {
         arc: MATRICES,
         index: zone.matrix as usize,
-    })?;
+    };
+    let old_matrix_bytes = bridge.member(old_matrix_member)?;
     let cell_count = old_matrix
         .width
         .checked_mul(old_matrix.height)
@@ -342,6 +343,7 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
     if old_matrix_bytes.len() < complete_matrix_len {
         return Err(Error::Format("map matrix tables are truncated".into()));
     }
+
     let mut owned = Vec::new();
     for cell in 0..cell_count {
         let chunk = *old_matrix
@@ -364,12 +366,19 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
         ));
     }
 
-    let new_matrix_id = next_archive_member(bridge, MATRICES)?;
-    if new_matrix_id >= 255 {
-        return Err(Error::BadPath(
-            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
-        ));
-    }
+    let matrix_shared = zones
+        .iter()
+        .any(|other| other.id != zone_id && other.matrix == zone.matrix);
+    // Mode-1 matrices have per-cell ownership; unique mode-0 matrices already
+    // belong only to this zone. Both can update their own pointers in place.
+    // Only a shared mode-0 matrix needs a separate matrix ID.
+    let needs_private_matrix = matrix_requires_copy(old_matrix.mode, matrix_shared);
+    let new_matrix_id = if needs_private_matrix {
+        Some(next_free_matrix_member(bridge, &[])?)
+    } else {
+        None
+    };
+
     let next_chunk = next_archive_member(bridge, CHUNKS)?;
     let chunk_end = next_chunk
         .checked_add(owned.len())
@@ -389,12 +398,25 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
         .enumerate()
         .map(|(offset, (cell, _))| (*cell, (next_chunk + offset) as u32))
         .collect();
-    let matrix_bytes = private_matrix_bytes(
-        old_matrix.width,
-        old_matrix.height,
-        &old_matrix_bytes,
-        &placements,
-    )?;
+    let mut matrix_bytes = if needs_private_matrix {
+        private_matrix_bytes(
+            old_matrix.width,
+            old_matrix.height,
+            &old_matrix_bytes,
+            &placements,
+        )?
+    } else {
+        old_matrix_bytes.clone()
+    };
+    if !needs_private_matrix {
+        for &(cell, chunk) in &placements {
+            let at = 8 + cell * 4;
+            let slot = matrix_bytes
+                .get_mut(at..at + 4)
+                .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
+            slot.copy_from_slice(&chunk.to_le_bytes());
+        }
+    }
 
     let headers_member = Member {
         arc: ZONE_HEADERS,
@@ -405,37 +427,40 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
         .checked_mul(ZONE_RECORD)
         .and_then(|base| base.checked_add(4))
         .ok_or_else(|| Error::BadPath("zone matrix header offset overflows".into()))?;
-    let header_slot = headers
-        .get_mut(header_at..header_at + 2)
-        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    let header_slot = if needs_private_matrix {
+        Some(
+            headers
+                .get_mut(header_at..header_at + 2)
+                .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?,
+        )
+    } else {
+        None
+    };
 
     // Copy source members byte-for-byte so mixed raw/LZ archive entries keep
-    // their own storage form. Every matrix cell gets a distinct new member.
+    // their own storage form. Each owned cell receives a distinct new member.
     for (offset, (_, source)) in owned.iter().enumerate() {
         let stored = bridge.member_stored(Member {
             arc: CHUNKS,
             index: *source,
         })?;
-        let target = next_chunk + offset;
         project
-            .write_member(CHUNKS, target, &stored)
+            .write_member(CHUNKS, next_chunk + offset, &stored)
             .map_err(|error| Error::Missing(error.to_string()))?;
     }
 
-    // New chunks and their matrix are complete before the zone header changes.
-    crate::catalog::write_member(
-        bridge,
-        Member {
-            arc: MATRICES,
-            index: new_matrix_id,
-        },
-        &matrix_bytes,
-    )?;
-    header_slot.copy_from_slice(&(new_matrix_id as u16).to_le_bytes());
-    crate::catalog::write_member(bridge, headers_member, &headers)?;
+    // Complete all chunk and matrix writes before redirecting a shared header.
+    let target_matrix_member = Member {
+        arc: MATRICES,
+        index: new_matrix_id.unwrap_or(zone.matrix as usize),
+    };
+    crate::catalog::write_member(bridge, target_matrix_member, &matrix_bytes)?;
+    if let (Some(matrix_id), Some(slot)) = (new_matrix_id, header_slot) {
+        slot.copy_from_slice(&(matrix_id as u16).to_le_bytes());
+        crate::catalog::write_member(bridge, headers_member, &headers)?;
+    }
     Ok(())
 }
-
 /// Ensure prop edits cannot mutate a chunk still referenced by another cell
 /// or map. This is idempotent: the expensive clone is made only when sharing
 /// is present, and subsequent editor opens leave the private chunks alone.
@@ -543,6 +568,12 @@ fn next_archive_member(bridge: &Bridge, arc: u16) -> Result<usize, Error> {
 
 /// Select an unused Black/White matrix slot. The NARC has 255 addressable
 /// matrix IDs; appending member 255 is not a valid substitute for a free slot.
+/// A shared mode-0 matrix needs a separate ID. Mode-1 matrices have
+/// per-cell zone ownership; a unique mode-0 matrix is already isolated.
+fn matrix_requires_copy(mode: u16, shared: bool) -> bool {
+    mode != 1 && shared
+}
+
 fn choose_free_matrix_id(
     used: &HashSet<u16>,
     reserved: &HashSet<u16>,
@@ -1472,7 +1503,7 @@ pub fn write_tiles_with_reserved_matrices(
     let matrix_shared = zones
         .iter()
         .any(|other| other.id != zone_id && other.matrix == zone.matrix);
-    let detached_matrix = if matrix_shared {
+    let detached_matrix = if matrix_requires_copy(current.mode, matrix_shared) {
         Some(next_free_matrix_member(bridge, reserved_matrix_ids)?)
     } else {
         None
@@ -1938,6 +1969,14 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn mode_one_shared_matrix_and_unique_mode_zero_can_update_in_place() {
+        assert!(!matrix_requires_copy(1, true));
+        assert!(!matrix_requires_copy(1, false));
+        assert!(!matrix_requires_copy(0, false));
+        assert!(matrix_requires_copy(0, true));
     }
 
     #[test]
