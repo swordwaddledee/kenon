@@ -1683,6 +1683,7 @@
     pickedProp = null;
     placed = [];
     scripts = [];
+    newGroundKey = null;
     adding = null;
     drag = null;
     moving = null;
