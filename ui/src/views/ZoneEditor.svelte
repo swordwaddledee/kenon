@@ -875,6 +875,9 @@
         // Object editing mutates chunk members directly. Detach any chunks
         // also referenced by another map/cell before exposing edit controls.
         if (!readOnly) {
+          // Event files can be reused between zones, just like ground chunks.
+          // Detach them before either event records or objects become editable.
+          await invoke<boolean>("ensure_private_zone_events", { zone: current });
           await invoke<boolean>("ensure_private_zone_chunks", { zone: current });
         }
         await load(false);

@@ -965,6 +965,63 @@ fn event_file(bridge: &Bridge, zone_id: usize) -> Result<(Member, Vec<u8>), Erro
     Ok((m, bridge.member(m)?))
 }
 
+fn event_data_shared_elsewhere(zones: &[Zone], zone_id: usize, event_data: u16) -> bool {
+    zones
+        .iter()
+        .any(|other| other.id != zone_id && other.event_data == event_data)
+}
+
+/// Detach a shared event-data NARC member before editing this zone. A number
+/// of Black/White locations reuse the same event file; writes to that member
+/// would otherwise change NPCs, doors or triggers in all of them.
+/// Returns true only when a private archive member was created.
+pub fn ensure_private_events(bridge: &Bridge, zone_id: usize) -> Result<bool, Error> {
+    let zones = world::zones(bridge)?;
+    let zone = zones
+        .get(zone_id)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    if !event_data_shared_elsewhere(&zones, zone_id, zone.event_data) {
+        return Ok(false);
+    }
+
+    let source = bridge.member(Member {
+        arc: EVENT_FILES,
+        index: zone.event_data as usize,
+    })?;
+    let new_index = next_archive_member(bridge, EVENT_FILES)?;
+    let new_event_data = u16::try_from(new_index).map_err(|_| {
+        Error::BadPath("no free event-data archive IDs remain (valid IDs are 0..65535)".into())
+    })?;
+
+    let headers_member = Member {
+        arc: ZONE_HEADERS,
+        index: 0,
+    };
+    let mut headers = bridge.member(headers_member)?;
+    let header_at = zone_id
+        .checked_mul(ZONE_RECORD)
+        .and_then(|base| base.checked_add(0x16))
+        .ok_or_else(|| Error::BadPath("zone event-data header offset overflows".into()))?;
+    let slot = headers
+        .get_mut(header_at..header_at + 2)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+
+    // Write the new data member first. If this fails the existing header
+    // remains untouched; if the header write fails, only an unused member
+    // remains in the mod.
+    crate::catalog::write_member(
+        bridge,
+        Member {
+            arc: EVENT_FILES,
+            index: new_index,
+        },
+        &source,
+    )?;
+    slot.copy_from_slice(&new_event_data.to_le_bytes());
+    crate::catalog::write_member(bridge, headers_member, &headers)?;
+    Ok(true)
+}
+
 /// The names of the maps whose people include one that looks like `code`.
 pub fn zones_placing(bridge: &Bridge, code: u16) -> Result<Vec<String>, Error> {
     let zones = world::zones(bridge)?;
@@ -1670,6 +1727,27 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn event_data_sharing_is_zone_specific() {
+        let zone = |id, event_data| Zone {
+            id,
+            place: String::new(),
+            name: format!("Zone {id}"),
+            place_id: 0,
+            area: 0,
+            matrix: 0,
+            event_data,
+            encounters: None,
+            music: [0; 4],
+            text_bank: 0,
+        };
+        let zones = vec![zone(0, 3), zone(1, 3), zone(2, 4)];
+        assert!(event_data_shared_elsewhere(&zones, 0, 3));
+        assert!(event_data_shared_elsewhere(&zones, 1, 3));
+        assert!(!event_data_shared_elsewhere(&zones, 2, 4));
+        assert!(!event_data_shared_elsewhere(&zones, 0, 9));
     }
 
     #[test]

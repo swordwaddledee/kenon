@@ -2511,6 +2511,15 @@ async fn resize_zone(
 }
 
 #[tauri::command]
+async fn ensure_private_zone_events(
+    state: State<'_, AppState>,
+    zone: usize,
+) -> Result<bool, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::ensure_private_events(&bridge, zone).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn ensure_private_zone_chunks(
     state: State<'_, AppState>,
     zone: usize,
@@ -3822,6 +3831,7 @@ pub fn run() {
             stamp_ground_chunk,
             set_zone_matrix,
             resize_zone,
+            ensure_private_zone_events,
             ensure_private_zone_chunks,
             zone_map,
             save_event,
