@@ -116,9 +116,6 @@ fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error>
     let labels = area_names(&zones);
     let required = ground_materials(bridge, zone)?;
     let existing_props = props::props(bridge, zone)?;
-    let current_models: HashMap<u16, String> =
-        props::prop_model_names_for_area(bridge, current)?.into_iter().collect();
-
     let mut candidates = BTreeSet::new();
     for area in (2..AREA_SEASON_END).step_by(4) {
         candidates.insert(area);
@@ -174,27 +171,16 @@ fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error>
         }
 
         // Existing object records store only a model ID. Require the target
-        // set to expose the same ID with the same model name before swapping.
-        match props::prop_model_names_for_area(bridge, area) {
-            Ok(models) => {
-                let target: HashMap<u16, String> = models.into_iter().collect();
-                let mut missing_objects = Vec::new();
-                for placed in &existing_props {
-                    let old_name = current_models.get(&placed.model);
-                    if old_name.is_none() || target.get(&placed.model) != old_name {
-                        missing_objects.push(old_name.cloned().unwrap_or_else(|| format!("model {}", placed.model)));
-                    }
-                }
-                missing_objects.sort();
-                missing_objects.dedup();
-                if !missing_objects.is_empty() {
-                    reason.push(format!(
-                        "existing placed objects would not resolve: {}",
-                        missing_objects.into_iter().take(3).collect::<Vec<_>>().join(", ")
-                    ));
-                }
+        // set to preserve the exact model bytes and all of their texture data.
+        match props::model_compatibility_issues(bridge, current, area, &existing_props) {
+            Ok(missing_objects) if !missing_objects.is_empty() => {
+                reason.push(format!(
+                    "existing placed objects would not resolve with identical models and textures: {}",
+                    missing_objects.into_iter().take(3).collect::<Vec<_>>().join(", ")
+                ));
             }
-            Err(e) => reason.push(format!("building set is unavailable: {e}")),
+            Ok(_) => {}
+            Err(e) => reason.push(format!("building set or textures are unavailable: {e}")),
         }
 
         let used_by = labels.get(&area).cloned().unwrap_or_default();
