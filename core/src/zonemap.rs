@@ -411,7 +411,7 @@ fn detach_zone_chunks(bridge: &Bridge, zone_id: usize) -> Result<(), Error> {
 
     // Copy source members byte-for-byte so mixed raw/LZ archive entries keep
     // their own storage form. Every matrix cell gets a distinct new member.
-    for (offset, (cell, source)) in owned.iter().enumerate() {
+    for (offset, (_, source)) in owned.iter().enumerate() {
         let stored = bridge.member_stored(Member {
             arc: CHUNKS,
             index: *source,
