@@ -939,6 +939,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_dictionary_records_that_overlap_the_name_table() {
+        let mut bytes = vec![0u8; 40];
+        bytes[0] = 0;
+        bytes[1] = 1;
+        bytes[2..4].copy_from_slice(&40u16.to_le_bytes());
+        bytes[4..6].copy_from_slice(&8u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&16u16.to_le_bytes());
+        // Root node, then a sub-header claiming one 8-byte record.
+        bytes[16..18].copy_from_slice(&8u16.to_le_bytes());
+        assert!(dict(&bytes, 0).is_none());
+    }
+
+    #[test]
     fn accepts_a_valid_empty_resource_dictionary() {
         // Empty G3D dictionaries end after the root node and may omit the
         // entry-size/name-offset sub-header entirely.
