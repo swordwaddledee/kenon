@@ -383,30 +383,31 @@ pub fn create_custom_environment(
 
     // Write all dependencies first. Until the zone header is redirected, the
     // new area record and its fresh set members are unreachable from the map.
-    crate::catalog::write_member(
-        bridge,
-        Member {
-            arc: GROUND_TEXTURES,
-            index: new_ground_set,
-        },
-        &ground_bank,
-    )?;
-    crate::catalog::write_member(
-        bridge,
-        Member {
-            arc: model_archive,
-            index: slot,
-        },
-        &source_models,
-    )?;
-    crate::catalog::write_member(
-        bridge,
-        Member {
-            arc: texture_archive,
-            index: slot,
-        },
-        &source_building_textures,
-    )?;
+    // These are exact copies of existing archive members. Preserve each
+    // source member's stored packing instead of guessing from the archive's
+    // last member (which may use a different LZ/raw representation).
+    let ground_stored = bridge.member_stored(Member {
+        arc: GROUND_TEXTURES,
+        index: source_ground_set as usize,
+    })?;
+    let model_stored = bridge.member_stored(Member {
+        arc: model_archive,
+        index: source_location.model_member,
+    })?;
+    let building_texture_stored = bridge.member_stored(Member {
+        arc: texture_archive,
+        index: source_location.texture_member,
+    })?;
+    project
+        .write_member(GROUND_TEXTURES, new_ground_set, &ground_stored)
+        .map_err(|error| Error::Missing(error.to_string()))?;
+    project
+        .write_member(model_archive, slot, &model_stored)
+        .map_err(|error| Error::Missing(error.to_string()))?;
+    project
+        .write_member(texture_archive, slot, &building_texture_stored)
+        .map_err(|error| Error::Missing(error.to_string()))?;
+    bridge.invalidate();
     bridge.write_file("a/0/1/3", &area_file)?;
 
     let headers_member = Member {
