@@ -490,6 +490,51 @@ pub fn prop_model_names_for_area(bridge: &Bridge, area: u16) -> Result<Vec<(u16,
     Ok(model_records(&bytes).into_iter().map(|m| (m.id, m.name)).collect())
 }
 
+/// Checks whether the model IDs used by placed objects still identify the
+/// exact same geometry and valid texture dependencies in another area.
+pub fn model_compatibility_issues(
+    bridge: &Bridge,
+    source_area: u16,
+    target_area: u16,
+    placed: &[Prop],
+) -> Result<Vec<String>, Error> {
+    let source_location = building_location(bridge, source_area)?;
+    let target_location = building_location(bridge, target_area)?;
+    let source_set = bridge.member(Member {
+        arc: source_location.model_archive,
+        index: source_location.model_member,
+    })?;
+    let target_set = bridge.member(Member {
+        arc: target_location.model_archive,
+        index: target_location.model_member,
+    })?;
+    let target_textures = texture_names(
+        bridge,
+        target_location.texture_archive,
+        target_location.texture_member,
+    )?;
+    let source_models = model_records(&source_set);
+    let target_models = model_records(&target_set);
+    let mut issues = Vec::new();
+    for prop in placed {
+        let source = source_models.iter().find(|m| m.id == prop.model);
+        let target = target_models.iter().find(|m| m.id == prop.model);
+        let label = source
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| format!("model {}", prop.model));
+        let same_model = source.zip(target).is_some_and(|(a, b)| a.bytes == b.bytes);
+        let textures_ok = target.is_some_and(|m| {
+            m.textures.iter().all(|name| target_textures.contains(name))
+        });
+        if !same_model || !textures_ok {
+            issues.push(label);
+        }
+    }
+    issues.sort();
+    issues.dedup();
+    Ok(issues)
+}
+
 /// Add a model from another area to this map's building set. The model is
 /// copied only when every material texture name is already present in the
 /// destination texture archive. Its model ID is reassigned to a free ID so
