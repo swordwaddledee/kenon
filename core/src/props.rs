@@ -611,10 +611,10 @@ pub fn model_compatibility_issues(
     Ok(issues)
 }
 
-/// Add a model from another area to this map's building set. The model is
-/// copied only when every material texture name is already present in the
-/// destination texture archive. Its model ID is reassigned to a free ID so
-/// existing objects are never redirected accidentally.
+/// Add a model from another area to this map's building set. Required
+/// named texture and palette resources are merged into the destination
+/// building texture bank before the model is written. Its model ID is
+/// reassigned to a free ID so existing placements are never redirected.
 pub fn import_prop_model(
     bridge: &Bridge,
     zone: usize,

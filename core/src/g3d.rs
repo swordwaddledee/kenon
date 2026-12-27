@@ -135,14 +135,22 @@ fn dict(b: &[u8], off: usize) -> Option<Dict<'_>> {
     if b[off] != 0 || rd16(b, off + 4)? != 8 || rd16(b, off + 6)? as usize != 8 + (count + 1) * 4 {
         return None;
     }
-    let names = off + size - count * 16;
+    let names = (off + size).checked_sub(count * 16)?;
     let sub = off + 8 + (count + 1) * 4;
-    let entry = rd16(b, sub)? as usize;
+    let names_end = names.checked_add(count * 16)?;
+    let names_bytes = b.get(names..names_end)?;
+    let (entry, records) = if count == 0 {
+        (0, b.get(names..names)?)
+    } else {
+        let entry = rd16(b, sub)? as usize;
+        let end = sub.checked_add(4)?.checked_add(count.checked_mul(entry)?)?;
+        (entry, b.get(sub + 4..end)?)
+    };
     Some(Dict {
         count,
         entry,
-        records: b.get(sub + 4..sub + 4 + count * entry)?,
-        names: b.get(names..names + count * 16)?,
+        records,
+        names: names_bytes,
         size,
     })
 }
@@ -200,7 +208,11 @@ impl<'a> Tex0<'a> {
         }
         let td = dict(block, 0x3C)?;
         let pd = dict(block, 0x3C + td.size)?;
-        if td.entry != 8 || pd.entry != 4 {
+        if (td.count > 0 && td.entry != 8) || (pd.count > 0 && pd.entry != 4) {
+            return None;
+        }
+        let data_start = 0x3Cusize.checked_add(td.size)?.checked_add(pd.size)?;
+        if tex_off < data_start {
             return None;
         }
         let textures = (0..td.count)
@@ -271,8 +283,8 @@ fn btx0_tex0(data: &[u8]) -> Result<&[u8], String> {
     if data.get(..4) != Some(b"BTX0") {
         return Err("texture member is not a BTX0 container".into());
     }
-    if rd16(data, 4) != Some(0xFEFF) || rd16(data, 6) != Some(1) {
-        return Err("unsupported BTX0 byte order or version".into());
+    if rd16(data, 4) != Some(0xFEFF) {
+        return Err("unsupported BTX0 byte order".into());
     }
     let file_size = rd32(data, 8).ok_or("BTX0 header is truncated")? as usize;
     if file_size > data.len() || file_size < 20
@@ -281,11 +293,15 @@ fn btx0_tex0(data: &[u8]) -> Result<&[u8], String> {
         return Err("BTX0 must contain one complete TEX0 block".into());
     }
     let offset = rd32(data, 0x10).ok_or("BTX0 block table is truncated")? as usize;
+    if offset < 20 || offset >= file_size {
+        return Err("BTX0 TEX0 offset is outside the block area".into());
+    }
     let block = data.get(offset..file_size).ok_or("BTX0 TEX0 offset is invalid")?;
     if block.get(..4) != Some(b"TEX0") {
         return Err("BTX0 does not point to a TEX0 block".into());
     }
-    let size = rd32(block, 4).ok_or("TEX0 size is missing")? as usize;
+    let declared_size = rd32(block, 4).ok_or("TEX0 size is missing")? as usize;
+    let size = if declared_size == 0 { block.len() } else { declared_size };
     if size < 0x3C || size > block.len() {
         return Err("TEX0 block is truncated".into());
     }
@@ -307,12 +323,10 @@ fn texture_bytes<'a>(tex: &'a Tex0<'a>, info: &TextureInfo) -> Option<&'a [u8]> 
 }
 
 fn palette_extent<'a>(tex: &'a Tex0<'a>, palette: &'a PaletteInfo) -> Option<&'a [u8]> {
-    let end = tex.palettes.iter()
-        .filter(|other| other.offset > palette.offset)
-        .map(|other| other.offset)
-        .min()
-        .unwrap_or(tex.pal.len());
-    tex.pal.get(palette.offset..end)
+    // Palette records do not carry an independent length. A texture's
+    // format determines the number of required halfwords; multiple names
+    // in one dictionary may intentionally share the same data offset.
+    tex.pal.get(palette.offset..)
 }
 
 fn palette_for_texture<'a>(
@@ -604,7 +618,8 @@ pub fn merge_btx0(
     let mut output = Vec::with_capacity(file_size);
     output.extend_from_slice(b"BTX0");
     output.extend_from_slice(&0xFEFFu16.to_le_bytes());
-    output.extend_from_slice(&1u16.to_le_bytes());
+    let version = rd16(destination, 6).unwrap_or(1);
+    output.extend_from_slice(&version.to_le_bytes());
     output.extend_from_slice(&(file_size as u32).to_le_bytes());
     output.extend_from_slice(&0x10u16.to_le_bytes());
     output.extend_from_slice(&1u16.to_le_bytes());
@@ -850,6 +865,18 @@ mod tests {
         let destination = sample_named("u", [0, 0x001F, 0x03E0, 0x7C00]);
         let source = sample_named("u", [0, 0x7C00, 0x03E0, 0x001F]);
         assert!(merge_btx0(&destination, &source, &["u".to_string()]).is_err());
+    }
+
+    #[test]
+    fn accepts_a_valid_empty_resource_dictionary() {
+        // Empty G3D dictionaries end after the root node and may omit the
+        // entry-size/name-offset sub-header entirely.
+        let bytes = [0u8, 0, 12, 0, 8, 0, 12, 0, 127, 0, 0, 255];
+        let parsed = dict(&bytes, 0).unwrap();
+        assert_eq!(parsed.count, 0);
+        assert_eq!(parsed.entry, 0);
+        assert!(parsed.records.is_empty());
+        assert!(parsed.names.is_empty());
     }
 
     #[test]
