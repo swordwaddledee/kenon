@@ -388,34 +388,34 @@ pub fn resize_zone(
             let local_cell = local_z * width_chunks + local_x;
             let matrix_cell = (min_z + local_z) * matrix_width + min_x + local_x;
             let chunk_bytes = match sources.get(&local_cell).copied() {
-            Some(source) => {
-                let bytes = bridge.member(Member { arc: CHUNKS, index: source })?;
-                let Some((_, w, h)) = chunk_grid(&bytes) else {
-                    return Err(Error::BadPath(format!(
-                        "source map chunk {source} has no editable ground grid"
-                    )));
-                };
-                if (w, h) != (CHUNK_TILES as u16, CHUNK_TILES as u16)
-                    || chunk_object_span(&bytes).is_err()
-                {
-                    return Err(Error::BadPath(format!(
-                        "source map chunk {source} is not a valid 32x32 editable chunk"
-                    )));
+                Some(source) => {
+                    let bytes = bridge.member(Member { arc: CHUNKS, index: source })?;
+                    let Some((_, w, h)) = chunk_grid(&bytes) else {
+                        return Err(Error::BadPath(format!(
+                            "source map chunk {source} has no editable ground grid"
+                        )));
+                    };
+                    if (w, h) != (CHUNK_TILES as u16, CHUNK_TILES as u16)
+                        || chunk_object_span(&bytes).is_err()
+                    {
+                        return Err(Error::BadPath(format!(
+                            "source map chunk {source} is not a valid 32x32 editable chunk"
+                        )));
+                    }
+                    bytes
                 }
-                bytes
+                None => empty_template.clone(),
+            };
+            if next_chunk >= u32::MAX as usize {
+                return Err(Error::BadPath("no free ground chunk member index remains".into()));
             }
-            None => empty_template.clone(),
-        };
-        if next_chunk >= u32::MAX as usize {
-            return Err(Error::BadPath("no free ground chunk member index remains".into()));
-        }
-        let chunk_id = next_chunk;
-        next_chunk += 1;
-        crate::catalog::write_member(
-            bridge,
-            Member { arc: CHUNKS, index: chunk_id },
-            &chunk_bytes,
-        )?;
+            let chunk_id = next_chunk;
+            next_chunk += 1;
+            crate::catalog::write_member(
+                bridge,
+                Member { arc: CHUNKS, index: chunk_id },
+                &chunk_bytes,
+            )?;
             let at = 8 + matrix_cell * 4;
             matrix_bytes[at..at + 4].copy_from_slice(&(chunk_id as u32).to_le_bytes());
         }
@@ -953,7 +953,7 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
                 return Err(Error::BadPath("no free ground chunk member index remains".into()));
             }
             let bytes = bridge.member(Member { arc: CHUNKS, index: source_id as usize })?;
-            let (first, gw, gh) = chunk_grid(&bytes)
+            let (_, gw, gh) = chunk_grid(&bytes)
                 .ok_or_else(|| Error::Format("map chunk has no editable ground grid".into()))?;
             if (mx % CHUNK_TILES) >= gw as usize || (mz % CHUNK_TILES) >= gh as usize {
                 return Err(Error::BadPath("tile falls outside the ground grid in its chunk".into()));
@@ -962,8 +962,8 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
             next_chunk += 1;
             let ptr = matrix_bytes.get_mut(8 + cell * 4..12 + cell * 4)
                 .ok_or_else(|| Error::Format("map matrix chunk pointer is missing".into()))?;
-            ptr.copy_from_slice(&((next_chunk - 1) as u32).to_le_bytes());
-            let _ = first;
+            let new_chunk_id = (next_chunk - 1) as u32;
+            ptr.copy_from_slice(&new_chunk_id.to_le_bytes());
         }
         let (_, bytes) = changed.get_mut(&cell)
             .ok_or_else(|| Error::Format("changed map chunk was not staged".into()))?;

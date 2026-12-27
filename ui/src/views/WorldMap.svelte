@@ -265,9 +265,7 @@
       allZones = allZones.map((z) => z.id === setup.zone
         ? { ...z, placeId, place: nextName, name: rename(z.name) }
         : z);
-      zones = zones.map((z) => z.id === setup.zone
-        ? { ...z, placeId, place: nextName, name: rename(z.name) }
-        : z);
+      zones = await invoke<Zone[]>("map_place", { zone: setup.zone });
       selected = selected ? { ...selected, place: nextName } : selected;
       mapSetup = { ...setup, placeId };
       await onSaved();
@@ -441,7 +439,7 @@
               <label><span>Height</span><input type="number" min="1" max="32" bind:value={resizeHeight} disabled={readOnly || resizingMap} /></label>
             </div>
           </div>
-          <p class="muted small">New cells copy this map's ground style and start without objects. Every chunk is made independent so painting and building placement stay local. Shrinking trims the far edges.</p>
+          <p class="muted small">New cells copy this map's ground style and start without objects. Each chunk is independent, so painting and building placement stay local. Shrinking is blocked if it would cut off an NPC, warp, sign, or trigger.</p>
           <div class="row-actions">
             <button onclick={saveLocationName} disabled={readOnly || savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
               {savingLocation ? "Saving..." : "Rename shared location"}
