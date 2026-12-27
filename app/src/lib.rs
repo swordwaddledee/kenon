@@ -2499,6 +2499,29 @@ async fn zone_map(
 }
 
 #[tauri::command]
+async fn resize_zone(
+    state: State<'_, AppState>,
+    zone: usize,
+    width_chunks: usize,
+    height_chunks: usize,
+) -> Result<u16, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::zonemap::resize_zone(&bridge, zone, width_chunks, height_chunks)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_zone_place_name(
+    state: State<'_, AppState>,
+    zone: usize,
+    place_id: u16,
+) -> Result<(), String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::world::set_place_name(&bridge, zone, place_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn save_event(
     state: State<'_, AppState>,
     zone: usize,
@@ -3772,11 +3795,13 @@ pub fn run() {
             trainer_locations,
             map_spots,
             map_place,
+            set_zone_place_name,
             map_themes,
             set_map_theme,
             ground_library,
             stamp_ground_chunk,
             set_zone_matrix,
+            resize_zone,
             zone_map,
             save_event,
             add_event,

@@ -132,6 +132,23 @@ pub fn zones(bridge: &Bridge) -> Result<Arc<Vec<Zone>>, Error> {
     })
 }
 
+/// Assigns a place-name bank entry to one zone, preserving the other header bits.
+pub fn set_place_name(bridge: &Bridge, zone_id: usize, place_id: u16) -> Result<(), Error> {
+    if place_id > 0x03FF {
+        return Err(Error::BadPath("place-name IDs must fit in 10 bits (0..1023)".into()));
+    }
+    let member = Member { arc: ZONE_HEADERS, index: 0 };
+    let mut headers = bridge.member(member)?;
+    let at = zone_id
+        .checked_mul(ZONE_RECORD)
+        .and_then(|base| base.checked_add(0x1A))
+        .ok_or_else(|| Error::BadPath("zone header offset overflows".into()))?;
+    let old = rd16(&headers, at).ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    let next = (old & !0x03FF) | place_id;
+    headers[at..at + 2].copy_from_slice(&next.to_le_bytes());
+    crate::catalog::write_member(bridge, member, &headers)
+}
+
 /// "Striaton City, Route 3 and 2 more": the places of a list, short.
 fn place_list(mut places: Vec<String>) -> String {
     places.dedup();

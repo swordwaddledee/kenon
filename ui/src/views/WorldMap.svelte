@@ -85,6 +85,9 @@
   let mapSetup = $state<{ zone: number; width: number; height: number; placeId: number } | null>(null);
   let locationName = $state("");
   let savingLocation = $state(false);
+  let resizeWidth = $state("1");
+  let resizeHeight = $state("1");
+  let resizingMap = $state(false);
   let trainerNames = $state<Entry[]>([]);
   // The largest whole scale that fits the pane, unless the user zoomed.
   let fit = $state(3);
@@ -191,6 +194,8 @@
       selected = { zone, place: map.zone.place || slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
       locationName = map.zone.place || slot.place || slot.name;
       mapSetup = { zone, width: map.width, height: map.height, placeId: map.zone.placeId };
+      resizeWidth = String(Math.max(1, Math.ceil(map.width / 32)));
+      resizeHeight = String(Math.max(1, Math.ceil(map.height / 32)));
     } catch (e) {
       placeError = String(e);
     } finally {
@@ -228,6 +233,83 @@
       placeError = `Could not save the location name: ${String(e)}`;
     } finally {
       savingLocation = false;
+    }
+  }
+
+  async function makeSeparateLocationName() {
+    const setup = mapSetup;
+    const nextName = locationName.trim();
+    if (!setup || !nextName || savingLocation || readOnly) return;
+    savingLocation = true;
+    placeError = null;
+    try {
+      const names = await textBank(2, 89);
+      const used = new Set(allZones.map((z) => z.placeId));
+      let placeId = names.findIndex((entry, index) =>
+        index < 1024 && !used.has(index) && !entry.trim()
+      );
+      if (placeId < 0) placeId = names.length;
+      if (placeId >= 1024) {
+        throw new Error("The Black/White place-name table is full (maximum ID 1023).");
+      }
+      if (placeId > names.length) names.length = placeId + 1;
+      names[placeId] = fromEditText(nextName);
+      await saveTextBank(2, 89, names);
+      await invoke("set_zone_place_name", { zone: setup.zone, placeId });
+
+      const previousName = allZones.find((z) => z.id === setup.zone)?.place ?? "";
+      const rename = (full: string) =>
+        previousName && full.startsWith(previousName)
+          ? nextName + full.slice(previousName.length)
+          : nextName;
+      allZones = allZones.map((z) => z.id === setup.zone
+        ? { ...z, placeId, place: nextName, name: rename(z.name) }
+        : z);
+      zones = zones.map((z) => z.id === setup.zone
+        ? { ...z, placeId, place: nextName, name: rename(z.name) }
+        : z);
+      selected = selected ? { ...selected, place: nextName } : selected;
+      mapSetup = { ...setup, placeId };
+      await onSaved();
+    } catch (e) {
+      placeError = `Could not create a separate location name: ${String(e)}`;
+    } finally {
+      savingLocation = false;
+    }
+  }
+
+  async function resizeMap() {
+    const setup = mapSetup;
+    const width = Number(resizeWidth);
+    const height = Number(resizeHeight);
+    if (!setup || resizingMap || readOnly) return;
+    if (!Number.isInteger(width) || !Number.isInteger(height)
+      || width < 1 || height < 1 || width > 32 || height > 32) {
+      placeError = "Map width and height must each be between 1 and 32 chunks.";
+      return;
+    }
+    const oldWidth = Math.max(1, Math.ceil(setup.width / 32));
+    const oldHeight = Math.max(1, Math.ceil(setup.height / 32));
+    if (width === oldWidth && height === oldHeight) return;
+    if ((width < oldWidth || height < oldHeight)
+      && !window.confirm("This resize will remove map chunks outside the new footprint. Continue?")) {
+      return;
+    }
+    resizingMap = true;
+    placeError = null;
+    try {
+      await invoke("resize_zone", { zone: setup.zone, widthChunks: width, heightChunks: height });
+      const map = await invoke<{ width: number; height: number; zone: { placeId: number } }>(
+        "zone_map", { zone: setup.zone }
+      );
+      mapSetup = { ...setup, width: map.width, height: map.height, placeId: map.zone.placeId };
+      resizeWidth = String(Math.max(1, Math.ceil(map.width / 32)));
+      resizeHeight = String(Math.max(1, Math.ceil(map.height / 32)));
+      await onSaved();
+    } catch (e) {
+      placeError = `Could not resize this map: ${String(e)}`;
+    } finally {
+      resizingMap = false;
     }
   }
 
@@ -350,13 +432,27 @@
           </p>
           <div class="map-size">
             <strong>{mapSetup.width} × {mapSetup.height} tiles</strong>
-            <span class="muted">Existing map footprint</span>
+            <span class="muted">Current 3D footprint</span>
           </div>
+          <label class="field">
+            <span>Map size (32 × 32 tile chunks)</span>
+            <div class="resize-fields">
+              <label><span>Width</span><input type="number" min="1" max="32" bind:value={resizeWidth} disabled={readOnly || resizingMap} /></label>
+              <label><span>Height</span><input type="number" min="1" max="32" bind:value={resizeHeight} disabled={readOnly || resizingMap} /></label>
+            </div>
+          </label>
+          <p class="muted small">New cells copy this map's ground style and start without objects. Every chunk is made independent so painting and building placement stay local. Shrinking trims the far edges.</p>
           <div class="row-actions">
             <button onclick={saveLocationName} disabled={readOnly || savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
-              {savingLocation ? "Saving..." : "Save location name"}
+              {savingLocation ? "Saving..." : "Rename shared location"}
             </button>
-            <button class="primary" onclick={() => edit(mapSetup!.zone)} disabled={savingLocation}>Open map editor</button>
+            <button onclick={makeSeparateLocationName} disabled={readOnly || savingLocation || !locationName.trim()}>
+              Make this map its own location
+            </button>
+            <button onclick={resizeMap} disabled={readOnly || resizingMap || savingLocation}>
+              {resizingMap ? "Resizing..." : "Resize 3D map"}
+            </button>
+            <button class="primary" onclick={() => edit(mapSetup!.zone)} disabled={savingLocation || resizingMap}>Open map editor</button>
           </div>
         </section>
       {/if}
@@ -533,6 +629,16 @@
     gap: 0.6rem;
     padding: 0.45rem 0;
     border-top: 1px solid var(--outline);
+  }
+  .resize-fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.5rem;
+  }
+  .resize-fields label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
   }
   .row-actions {
     display: flex;
