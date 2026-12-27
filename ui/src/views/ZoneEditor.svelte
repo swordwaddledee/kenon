@@ -1603,17 +1603,22 @@
           await invoke("move_events", { zone: current, moves: step.moves });
           stale = true;
         }
+        undo = undo.slice(0, -1);
+        }
       } else if (step.t === "delEvent") {
         await invoke("insert_event", { zone: current, kind: step.kind, index: step.index, record: step.record });
+        undo = undo.slice(0, -1);
         await load();
         picked = map?.events.find((e) => e.kind === step.kind && e.index === step.index) ?? null;
       } else if (step.t === "delProp") {
         await invoke("insert_prop", { chunk: step.chunk, index: step.index, record: step.record });
+        undo = undo.slice(0, -1);
         renderStamp++;
         await loadProps();
         pickedProp = placed.find((q) => q.chunk === step.chunk && q.index === step.index) ?? null;
       } else if (step.t === "addProp") {
         await invoke("remove_prop", { chunk: step.chunk, index: step.index });
+        undo = undo.slice(0, -1);
         pickedProp = null;
         renderStamp++;
         await loadProps();
@@ -1629,12 +1634,14 @@
             previousChunk: step.previousChunk,
           });
         }
+        undo = undo.slice(0, -1);
         picked = null;
         pickedProp = null;
         renderStamp++;
         await load();
       } else if (step.t === "theme") {
         await invoke("set_map_theme", { zone: current, area: step.previous });
+        undo = undo.slice(0, -1);
         themeArea = canonicalArea(step.previous);
         renderStamp++;
         await load();
@@ -1649,6 +1656,7 @@
             y: step.y,
             rot: step.rot,
           });
+          undo = undo.slice(0, -1);
           renderStamp++;
           await loadProps();
           if (pickedProp) pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
@@ -1660,13 +1668,14 @@
           ev.z = step.z;
         }
         await invoke("move_event", { zone: current, kind: step.kind, index: step.index, x: step.x, z: step.z });
+        undo = undo.slice(0, -1);
         stale = true;
       } else {
         await invoke("remove_event", { zone: current, kind: step.kind, index: step.index });
+        undo = undo.slice(0, -1);
         if (picked?.kind === step.kind && picked.index === step.index) picked = null;
         await load();
       }
-      undo = undo.slice(0, -1);
       play("cancel");
       onSaved();
     } catch (err) {
