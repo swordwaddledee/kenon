@@ -392,20 +392,23 @@ fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLocation, Err
 }
 
 fn texture_names(bridge: &Bridge, archive: u16, member: usize) -> Result<HashSet<String>, Error> {
-    let bytes = bridge.member(Member { arc: archive, index: member })?;
-    let mut names = HashSet::new();
-    for block in crate::g3d::find_tex0(&bytes) {
-        if let Some(tex) = crate::g3d::Tex0::parse(block) {
-            // A name alone is not enough: make sure the texture payload and
-            // a usable palette are present, just as the renderer will decode it.
-            for (index, info) in tex.textures.iter().enumerate() {
-                if tex.decode(index).is_some() {
-                    names.insert(info.name.clone());
+    let key = format!("map-asset-textures/{archive}/{member}");
+    bridge.cached(&key, || {
+        let bytes = bridge.member(Member { arc: archive, index: member })?;
+        let mut names = HashSet::new();
+        for block in crate::g3d::find_tex0(&bytes) {
+            if let Some(tex) = crate::g3d::Tex0::parse(block) {
+                // A name alone is not enough: verify that texels and a usable
+                // palette can actually be decoded by the same code as preview.
+                for (index, info) in tex.textures.iter().enumerate() {
+                    if tex.decode(index).is_some() {
+                        names.insert(info.name.clone());
+                    }
                 }
             }
         }
-    }
-    Ok(names)
+        Ok(names)
+    }).map(|names| names.as_ref().clone())
 }
 
 struct ModelRecord {
@@ -433,6 +436,12 @@ fn model_records(bytes: &[u8]) -> Vec<ModelRecord> {
 /// Models from every outdoor and indoor building set whose named material
 /// textures all exist in this map's building texture archive.
 pub fn prop_library(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Error> {
+    let key = format!("map-asset-prop-library/{zone}");
+    bridge.cached(&key, || prop_library_uncached(bridge, zone))
+        .map(|assets| assets.as_ref().clone())
+}
+
+fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Error> {
     let target_area = area_for_zone(bridge, zone)?;
     let target = building_location(bridge, target_area)?;
     let available = texture_names(bridge, target.texture_archive, target.texture_member)?;
@@ -581,7 +590,7 @@ fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error>
     out[4 + count * 4..8 + count * 4].copy_from_slice(&(new_def as u32).to_le_bytes());
     for (i, offset) in files.iter().enumerate() {
         let at = 4 + (new_count + i) * 4;
-        out[at..at + 4].copy_from_slice(&(offset + 8).to_le_bytes());
+        out[at..at + 4].copy_from_slice(&(*offset + 8).to_le_bytes());
     }
     let new_file_slot = 4 + (new_count + count) * 4;
     out[new_file_slot..new_file_slot + 4].copy_from_slice(&(new_file as u32).to_le_bytes());
@@ -596,6 +605,27 @@ fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn building_set_append_preserves_old_entries_and_adds_unique_id() {
+        let mut set = vec![0u8; 32];
+        set[2] = 2; // one model, count is stored as 2*n
+        set[4..8].copy_from_slice(&12u32.to_le_bytes());
+        set[8..12].copy_from_slice(&16u32.to_le_bytes());
+        set[12..14].copy_from_slice(&7u16.to_le_bytes());
+        set[16..20].copy_from_slice(b"BMD0");
+        set[24..28].copy_from_slice(&16u32.to_le_bytes());
+        let model = b"BMD0\0\0\0\0\x10\0\0\0\0\0\0";
+        let out = append_model_set(&set, 19, model).unwrap();
+        assert_eq!(out[2], 4);
+        assert_eq!(rd32(&out, 4), Some(20));
+        assert_eq!(rd32(&out, 8), Some(24));
+        assert_eq!(rd32(&out, 12), Some(40));
+        assert_eq!(rd32(&out, 16), Some(44));
+        assert_eq!(rd16(&out, 20), Some(7));
+        assert_eq!(rd16(&out, 40), Some(19));
+        assert_eq!(&out[44..], model);
+    }
 
     #[test]
     fn record_round_trip() {
