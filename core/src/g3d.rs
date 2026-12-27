@@ -142,9 +142,16 @@ fn dict(b: &[u8], off: usize) -> Option<Dict<'_>> {
     let (entry, records) = if count == 0 {
         (0, b.get(names..names)?)
     } else {
+        let record_start = sub.checked_add(4)?;
+        if record_start > names {
+            return None;
+        }
         let entry = rd16(b, sub)? as usize;
-        let end = sub.checked_add(4)?.checked_add(count.checked_mul(entry)?)?;
-        (entry, b.get(sub + 4..end)?)
+        let end = record_start.checked_add(count.checked_mul(entry)?)?;
+        if end > names {
+            return None;
+        }
+        (entry, b.get(record_start..end)?)
     };
     Some(Dict {
         count,
