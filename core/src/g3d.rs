@@ -21,6 +21,8 @@
 //! A texture's palette is the one named `<texture>_pl` when the set has
 //! it, else the palette whose colours cover every index the texture uses.
 
+use std::collections::BTreeMap;
+
 use crate::image::Rgba;
 
 /// The GX texture formats (TEXIMAGE_PARAM bits 26-28).
