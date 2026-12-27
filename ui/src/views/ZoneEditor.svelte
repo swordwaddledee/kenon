@@ -75,6 +75,7 @@
     model: number;
     name: string;
     sourceName: string;
+    environmentArea: number | null;
     compatible: boolean;
     missingTextures: string[];
   }
@@ -83,6 +84,7 @@
     sourceX: number;
     sourceZ: number;
     sourceName: string;
+    environmentArea: number | null;
     compatible: boolean;
     missingTextures: string[];
   }
@@ -171,7 +173,8 @@
     | { t: "move"; kind: Kind; index: number; x: number; z: number }
     | { t: "add"; kind: Kind; index: number }
     | { t: "prop"; chunk: number; index: number; x: number; z: number; y: number; rot: number }
-    | { t: "matrix"; previous: number };
+    | { t: "matrix"; previous: number }
+    | { t: "theme"; previous: number };
 
   const TOOLS: [Tool, string, string][] = [
     ["select", "Select", "V"],
@@ -498,7 +501,9 @@
       const found = await invoke<MapTheme[]>("map_themes", { zone });
       if (zone !== current) return;
       mapThemes = found;
-      themeArea = selectedArea;
+      themeArea = selectedArea >= 2 && selectedArea < 0xD2
+        ? 2 + Math.floor((selectedArea - 2) / 4) * 4
+        : selectedArea;
     } catch (err) {
       if (zone === current) {
         mapThemes = [];
@@ -651,15 +656,21 @@
   }
 
   async function addProp(p: Pt) {
-    if (newAssetKey === null) return;
+    if (newAssetKey === null || busy) return;
+    const chosen = propLibrary.find((asset) => assetKey(asset) === newAssetKey);
+    if (!chosen?.compatible || chosen.environmentArea === null) return;
+    const previousArea = themeArea ?? map?.zone.area ?? chosen.environmentArea;
+    const switchArea = chosen.environmentArea !== previousArea;
     busy = true;
     try {
-      const sourceArea = Math.floor(newAssetKey / 65536);
-      const sourceModel = newAssetKey % 65536;
+      if (switchArea) {
+        await invoke("set_map_theme", { zone: current, area: chosen.environmentArea });
+        themeArea = chosen.environmentArea;
+      }
       const model = await invoke<number>("import_prop_model", {
         zone: current,
-        sourceArea,
-        sourceModel,
+        sourceArea: chosen.sourceArea,
+        sourceModel: chosen.model,
       });
       const [chunk, index] = await invoke<[number, number]>("add_prop", {
         zone: current,
@@ -669,15 +680,23 @@
         y: 0,
         rot: 0,
       });
-      undo = [...undo.slice(-99), { t: "addProp", chunk, index }];
+      const changes: Step[] = [];
+      if (switchArea) changes.push({ t: "theme", previous: previousArea });
+      changes.push({ t: "addProp", chunk, index });
+      undo = [...undo.slice(-99), ...changes];
       play("decide");
       adding = null;
       onSaved();
       renderStamp++;
-      await loadProps();
+      await load();
       pickedProp = placed.find((q) => q.chunk === chunk && q.index === index) ?? null;
       picked = null;
     } catch (err) {
+      if (switchArea) {
+        await invoke("set_map_theme", { zone: current, area: previousArea }).catch(() => {});
+        themeArea = previousArea;
+        await load();
+      }
       error = String(err);
     } finally {
       busy = false;
@@ -685,15 +704,21 @@
   }
 
   async function stampGround(p: Pt) {
-    if (newGroundKey === null || !map) return;
+    if (newGroundKey === null || !map || busy) return;
     const source = groundLibrary[newGroundKey];
-    if (!source?.compatible) return;
+    if (!source?.compatible || source.environmentArea === null) return;
     const { sourceZone, sourceX, sourceZ } = source;
     const targetX = Math.floor(p.x / 32);
     const targetZ = Math.floor(p.z / 32);
+    const previousArea = themeArea ?? map.zone.area;
+    const switchArea = source.environmentArea !== previousArea;
     busy = true;
     error = null;
     try {
+      if (switchArea) {
+        await invoke("set_map_theme", { zone: current, area: source.environmentArea });
+        themeArea = source.environmentArea;
+      }
       const previous = await invoke<number>("stamp_ground_chunk", {
         zone: current,
         targetX,
@@ -702,7 +727,10 @@
         sourceX,
         sourceZ,
       });
-      undo = [...undo.slice(-99), { t: "matrix", previous }];
+      const changes: Step[] = [];
+      if (switchArea) changes.push({ t: "theme", previous: previousArea });
+      changes.push({ t: "matrix", previous });
+      undo = [...undo.slice(-99), ...changes];
       adding = null;
       picked = null;
       pickedProp = null;
@@ -711,6 +739,11 @@
       onSaved();
       play("decide");
     } catch (err) {
+      if (switchArea) {
+        await invoke("set_map_theme", { zone: current, area: previousArea }).catch(() => {});
+        themeArea = previousArea;
+        await load();
+      }
       error = String(err);
       play("cancel");
     } finally {
@@ -1543,6 +1576,11 @@
         pickedProp = null;
         renderStamp++;
         await load();
+      } else if (step.t === "theme") {
+        await invoke("set_map_theme", { zone: current, area: step.previous });
+        themeArea = step.previous;
+        renderStamp++;
+        await load();
       } else if (step.t === "prop") {
         const pr = placed.find((q) => q.chunk === step.chunk && q.index === step.index);
         if (pr) {
@@ -1965,20 +2003,25 @@
     asset(`propasset/${Math.floor(key / 65536)}/${key % 65536}?px=64`);
   const compatibleGroundLibrary = $derived(groundLibrary.filter((p) => p.compatible));
   const unavailableGroundLibrary = $derived(groundLibrary.filter((p) => !p.compatible));
+  const themeLabel = (area: number) =>
+    mapThemes.find((theme) => theme.area === area)?.name ?? `Area ${area}`;
   const groundOptions = $derived(compatibleGroundLibrary.map((p) => [
     groundLibrary.findIndex((candidate) =>
       candidate.sourceZone === p.sourceZone &&
       candidate.sourceX === p.sourceX &&
       candidate.sourceZ === p.sourceZ
     ),
-    `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}`,
+    `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}${p.environmentArea !== themeArea ? ` · switch to ${themeLabel(p.environmentArea!)}` : ""}`,
   ] as [number, string]));
   const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.compatible));
   const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.compatible));
   const objectOptions = $derived(compatiblePropLibrary.map((p) => {
     const key = assetKey(p);
     const [label] = objectBase(p.name);
-    return [key, `${label || p.name} · ${p.sourceName} (${p.model})`] as [number, string];
+    const environment = p.environmentArea !== themeArea
+      ? ` · switch to ${themeLabel(p.environmentArea!)}`
+      : "";
+    return [key, `${label || p.name} · ${p.sourceName} (${p.model})${environment}`] as [number, string];
   }));
   const tipLeft = $derived(Math.min(mouse.x + 14, (stage?.clientWidth ?? 9999) - 190));
   const stageCursor = $derived(adding ? "copy" : painting ? "crosshair" : "default");
