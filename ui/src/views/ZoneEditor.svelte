@@ -751,6 +751,7 @@
         sourceX,
         sourceZ,
         season,
+        reservedMatrixIds: undo.filter((step) => step.t === "matrix").map((step) => step.previous),
       });
       undo = [...undo.slice(-99), { t: "matrix", previous }];
       adding = null;
@@ -1226,7 +1227,7 @@
   async function writeTiles(after: TileWrite[], before: TileWrite[] | null, moves?: [Kind, number, number, number][]) {
     if (before) undo = [...undo.slice(-99), { t: "tiles", before, moves }];
     try {
-      await invoke("write_tiles", { zone: current, tiles: after });
+      await invoke("write_tiles", { zone: current, tiles: after, reservedMatrixIds: undo.filter((step) => step.t === "matrix").map((step) => step.previous) });
       if (moves?.length) {
         const now = moves.map(([kind, index]) => {
           const ev = map!.events.find((e) => e.kind === kind && e.index === index)!;
@@ -1579,7 +1580,7 @@
     try {
       if (step.t === "tiles") {
         setLocal(step.before);
-        await invoke("write_tiles", { zone: current, tiles: step.before });
+        await invoke("write_tiles", { zone: current, tiles: step.before, reservedMatrixIds: undo.filter((step) => step.t === "matrix").map((step) => step.previous) });
         if (step.moves?.length) {
           for (const [kind, index, x, z] of step.moves) {
             const ev = map.events.find((e) => e.kind === kind && e.index === index);

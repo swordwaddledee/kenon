@@ -2714,6 +2714,7 @@ async fn stamp_ground_chunk(
     source_x: usize,
     source_z: usize,
     season: usize,
+    reserved_matrix_ids: Option<Vec<u16>>,
 ) -> Result<u16, String> {
     let bridge = state.need_bridge()?;
     kenon_core::zonemap::stamp_ground_chunk(
@@ -2726,6 +2727,7 @@ async fn stamp_ground_chunk(
             source_x,
             source_z,
             season,
+            reserved_matrix_ids: reserved_matrix_ids.unwrap_or_default(),
         },
     )
     .map_err(|e| e.to_string())
@@ -2862,9 +2864,16 @@ async fn write_tiles(
     state: State<'_, AppState>,
     zone: usize,
     tiles: Vec<(usize, usize, u16, u16)>,
+    reserved_matrix_ids: Option<Vec<u16>>,
 ) -> Result<(), String> {
     let bridge = state.need_bridge()?;
-    kenon_core::zonemap::write_tiles(&bridge, zone, &tiles).map_err(|e| e.to_string())
+    kenon_core::zonemap::write_tiles_with_reserved_matrices(
+        &bridge,
+        zone,
+        &tiles,
+        reserved_matrix_ids.as_deref().unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

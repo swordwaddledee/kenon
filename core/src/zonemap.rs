@@ -541,6 +541,42 @@ fn next_archive_member(bridge: &Bridge, arc: u16) -> Result<usize, Error> {
     Ok(base.max(project_next))
 }
 
+/// Select an unused Black/White matrix slot. The NARC has 255 addressable
+/// matrix IDs; appending member 255 is not a valid substitute for a free slot.
+fn choose_free_matrix_id(
+    used: &HashSet<u16>,
+    reserved: &HashSet<u16>,
+    project_overrides: &HashSet<usize>,
+) -> Option<u16> {
+    (0u16..=254).find(|id| {
+        !used.contains(id)
+            && !reserved.contains(id)
+            && !project_overrides.contains(&(*id as usize))
+    })
+}
+
+/// A matrix slot is reusable only when no zone points at it, the mod has not
+/// already written data there, and the editor's undo stack does not refer to it.
+fn next_free_matrix_member(
+    bridge: &Bridge,
+    reserved_ids: &[u16],
+) -> Result<usize, Error> {
+    let zones = world::zones(bridge)?;
+    let used: HashSet<u16> = zones.iter().map(|zone| zone.matrix).collect();
+    let reserved: HashSet<u16> = reserved_ids.iter().copied().collect();
+    let project_overrides: HashSet<usize> = bridge
+        .project()
+        .map(|project| project.members(MATRICES).into_iter().collect())
+        .unwrap_or_default();
+    choose_free_matrix_id(&used, &reserved, &project_overrides)
+        .map(|id| id as usize)
+        .ok_or_else(|| {
+            Error::BadPath(
+                "all 255 Black/White map matrix slots are in use, modified by this project, or reserved by undo history".into(),
+            )
+        })
+}
+
 /// Clone a chunk while clearing only its placed-object section. The geometry,
 /// materials, collision grid and any trailing sections remain unchanged.
 fn chunk_without_objects(bytes: &[u8]) -> Result<Vec<u8>, Error> {
@@ -743,13 +779,8 @@ pub fn resize_zone(
         }
     }
 
-    let new_matrix_id = next_archive_member(bridge, MATRICES)?;
-    // The zone header's matrixId field is 0..254 in Black/White.
-    if new_matrix_id >= 255 {
-        return Err(Error::BadPath(
-            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
-        ));
-    }
+    // Matrix IDs are a fixed 0..254 space, not an append-only archive.
+    let new_matrix_id = next_free_matrix_member(bridge, &[])?;
     let mut next_chunk = next_archive_member(bridge, CHUNKS)?;
     for local_z in 0..height_chunks {
         for local_x in 0..width_chunks {
@@ -828,6 +859,8 @@ pub struct GroundChunkStamp {
     pub source_x: usize,
     pub source_z: usize,
     pub season: usize,
+    /// Matrix IDs held by the editor's undo history.
+    pub reserved_matrix_ids: Vec<u16>,
 }
 
 /// Replace one 32 by 32 cell with a reusable chunk from any other map.
@@ -843,6 +876,7 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u1
         source_x,
         source_z,
         season,
+        reserved_matrix_ids,
     } = stamp;
     let zones = world::zones(bridge)?;
     let zone = zones
@@ -936,12 +970,7 @@ pub fn stamp_ground_chunk(bridge: &Bridge, stamp: GroundChunkStamp) -> Result<u1
         .get_mut(chunk_at..chunk_at + 4)
         .ok_or_else(|| Error::Format("map matrix chunk table is truncated".into()))?;
     chunk_slot.copy_from_slice(&(new_chunk as u32).to_le_bytes());
-    let new_matrix = next_archive_member(bridge, MATRICES)?;
-    if new_matrix >= 255 {
-        return Err(Error::BadPath(
-            "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
-        ));
-    }
+    let new_matrix = next_free_matrix_member(bridge, &reserved_matrix_ids)?;
 
     // Bring the mesh's named textures and palettes into the destination
     // environment's own seasonal banks. The map keeps its current area ID.
@@ -1420,6 +1449,17 @@ pub type TileWrite = (usize, usize, u16, u16);
 /// Writes tiles, each with its own terrain and flags, writing each map
 /// chunk once.
 pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Result<(), Error> {
+    write_tiles_with_reserved_matrices(bridge, zone_id, tiles, &[])
+}
+
+/// Writes tiles without reusing matrix IDs that still occur in the editor's
+/// undo history.
+pub fn write_tiles_with_reserved_matrices(
+    bridge: &Bridge,
+    zone_id: usize,
+    tiles: &[TileWrite],
+    reserved_matrix_ids: &[u16],
+) -> Result<(), Error> {
     if tiles.is_empty() {
         return Ok(());
     }
@@ -1433,13 +1473,7 @@ pub fn write_tiles(bridge: &Bridge, zone_id: usize, tiles: &[TileWrite]) -> Resu
         .iter()
         .any(|other| other.id != zone_id && other.matrix == zone.matrix);
     let detached_matrix = if matrix_shared {
-        let new_matrix = next_archive_member(bridge, MATRICES)?;
-        if new_matrix >= 255 {
-            return Err(Error::BadPath(
-                "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into(),
-            ));
-        }
-        Some(new_matrix)
+        Some(next_free_matrix_member(bridge, reserved_matrix_ids)?)
     } else {
         None
     };
@@ -1904,6 +1938,21 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn free_matrix_allocator_skips_used_reserved_and_project_owned_slots() {
+        let used: HashSet<u16> = (0..254).collect();
+        let reserved = HashSet::from([254u16]);
+        assert_eq!(choose_free_matrix_id(&used, &reserved, &HashSet::new()), None);
+
+        let used = HashSet::from([0u16, 1]);
+        let reserved = HashSet::from([2u16]);
+        let overrides = HashSet::from([3usize]);
+        assert_eq!(
+            choose_free_matrix_id(&used, &reserved, &overrides),
+            Some(4)
+        );
     }
 
     #[test]
