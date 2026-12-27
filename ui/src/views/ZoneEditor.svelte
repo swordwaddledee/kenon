@@ -148,7 +148,7 @@
 
   const TOOLS: [Tool, string, string][] = [
     ["select", "Select", "V"],
-    ["paint", "Paint", "B"],
+    ["paint", "Collision paint", "B"],
     ["box", "Box", "R"],
     ["fill", "Fill", "G"],
     ["pick", "Pick", "I"],
@@ -164,7 +164,7 @@
   const KIND_LABEL: Record<Kind, string> = { npc: "Person", warp: "Warp", pos: "Trigger", bg: "Sign" };
   const HINT: Record<Tool, string> = {
     select: "Click to select. Drag to move. Drag on empty ground to select tiles.",
-    paint: "Click or drag to paint. Right click picks a tile.",
+    paint: "Click or drag to change movement and collision types. Right click picks a tile.",
     box: "Drag a box to fill it.",
     fill: "Click to fill an area of the same tile.",
     pick: "Click a tile to paint with it.",
@@ -1873,7 +1873,7 @@
 {/if}
 <div class="zone-editor" class:covered={!!scriptOpen}>
   <header class="bar">
-    <button onclick={() => (play("cancel"), onBack())}>World map</button>
+    <button onclick={() => (play("cancel"), onBack())}>Map slots</button>
     <button onclick={zoneScripts}>Scripts</button>
     <h2>{map?.zone.name ?? ""}</h2>
     {#if zones.length > 1}
@@ -1975,6 +1975,9 @@
         </div>
       {/if}
       <p class="muted small tool-hint">{hint}</p>
+      {#if tool === "paint" || tool === "box" || tool === "fill"}
+        <p class="muted small tool-hint">This edits gameplay tile attributes. It does not reshape or repaint the 3D ground mesh.</p>
+      {/if}
     </aside>
 
     <!-- svelte-ignore a11y_no_static_element_interactions -->
