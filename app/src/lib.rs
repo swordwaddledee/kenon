@@ -2672,6 +2672,17 @@ async fn set_map_theme(
 }
 
 #[tauri::command]
+async fn create_custom_environment(
+    state: State<'_, AppState>,
+    zone: usize,
+    season: usize,
+) -> Result<u16, String> {
+    let bridge = state.need_bridge()?;
+    kenon_core::map_assets::create_custom_environment(&bridge, zone, season)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn ground_library(
     state: State<'_, AppState>,
     zone: usize,
@@ -2689,6 +2700,7 @@ async fn stamp_ground_chunk(
     source_zone: usize,
     source_x: usize,
     source_z: usize,
+    season: usize,
 ) -> Result<u16, String> {
     let bridge = state.need_bridge()?;
     kenon_core::zonemap::stamp_ground_chunk(
@@ -2699,6 +2711,7 @@ async fn stamp_ground_chunk(
         source_zone,
         source_x,
         source_z,
+        season,
     )
     .map_err(|e| e.to_string())
 }
@@ -3798,6 +3811,7 @@ pub fn run() {
             set_zone_place_name,
             map_themes,
             set_map_theme,
+            create_custom_environment,
             ground_library,
             stamp_ground_chunk,
             set_zone_matrix,

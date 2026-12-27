@@ -17,6 +17,7 @@ const ZONE_HEADERS: u16 = 12;
 const CHUNKS: u16 = 8;
 const GROUND_TEXTURES: u16 = 14;
 const AREA_RECORD: usize = 10;
+const AREA_RECORD_COUNT: usize = 282;
 const ZONE_RECORD: usize = 48;
 const AREA_SEASON_END: u16 = 0xD2;
 
@@ -84,8 +85,7 @@ fn ground_materials(bridge: &Bridge, zone: usize) -> Result<HashSet<String>, Err
 
 fn seasonal_texture_sets_for_area(bridge: &Bridge, area: u16) -> Result<Vec<usize>, Error> {
     let area = canonical_area(area);
-    let area_file = bridge.source().read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let area_file = bridge.read_file("a/0/1/3")?;
     let areas: Vec<u16> = if (2..AREA_SEASON_END).contains(&area) {
         (0..4).map(|season| area + season).collect()
     } else {
@@ -99,6 +99,209 @@ fn seasonal_texture_sets_for_area(bridge: &Bridge, area: u16) -> Result<Vec<usiz
         sets.push(rd16(rec, 2).unwrap_or(0) as usize);
     }
     Ok(sets)
+}
+
+fn building_slot_index(area: u16) -> usize {
+    if area >= AREA_SEASON_END {
+        (area - AREA_SEASON_END) as usize
+    } else if area >= 2 {
+        ((area - 2) / 4) as usize
+    } else {
+        0
+    }
+}
+
+fn archive_visible_count(bridge: &Bridge, archive: u16) -> Result<usize, Error> {
+    let base = bridge.base_archive(archive)?.len();
+    let project_next = bridge.project()
+        .and_then(|project| project.last_member(archive))
+        .map_or(0, |last| last.saturating_add(1));
+    Ok(base.max(project_next))
+}
+
+fn next_member_index(bridge: &Bridge, archive: u16) -> Result<usize, Error> {
+    archive_visible_count(bridge, archive)
+}
+
+/// Give one zone an independent area record and independent ground/building
+/// texture and model banks. The game's area table is fixed at 282 records;
+/// a dedicated area can only use an unreferenced building-set slot that the
+/// game already has. No existing zone is allowed to share that slot.
+pub fn create_custom_environment(
+    bridge: &Bridge,
+    zone_id: usize,
+    season: usize,
+) -> Result<u16, Error> {
+    if season > 3 {
+        return Err(Error::BadPath("season must be between 0 (spring) and 3 (winter)".into()));
+    }
+    let project = bridge.project()
+        .ok_or_else(|| Error::BadPath("open a Januz mod project before creating a custom environment".into()))?;
+    let zones = world::zones(bridge)?;
+    let zone = zones.get(zone_id)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    let source_area = zone.area;
+    let source_record_id = if (2..AREA_SEASON_END).contains(&source_area) {
+        canonical_area(source_area) + season as u16
+    } else {
+        source_area
+    };
+
+    let mut area_file = bridge.read_file("a/0/1/3")?;
+    let base_area_file = bridge.source().read("a/0/1/3")
+        .map_err(|error| Error::Missing(format!("base area table: {error}")))?;
+    if area_file.len() != AREA_RECORD_COUNT * AREA_RECORD
+        || base_area_file.len() != AREA_RECORD_COUNT * AREA_RECORD
+    {
+        return Err(Error::Format(format!(
+            "area table must contain exactly {AREA_RECORD_COUNT} records of {AREA_RECORD} bytes"
+        )));
+    }
+    let source_at = source_record_id as usize * AREA_RECORD;
+    let source_record = area_file.get(source_at..source_at + AREA_RECORD)
+        .ok_or_else(|| Error::Missing(format!("source area record {source_record_id}")))?;
+    let source_record = source_record.to_vec();
+    let source_ground_set = rd16(&source_record, 2)
+        .ok_or_else(|| Error::Format("source area has no ground texture-set id".into()))?;
+    let source_location = props::building_location(bridge, source_area)?;
+    let model_archive = source_location.model_archive;
+    let texture_archive = source_location.texture_archive;
+
+    // A slot is separate for indoor and outdoor archives. Seasonal siblings
+    // share it, while an indoor use does not reserve the corresponding outdoor
+    // member (and vice versa).
+    let target_indoor = source_record[6] != 0;
+    let used_slots: HashSet<usize> = zones.iter()
+        .filter_map(|entry| {
+            let at = entry.area as usize * AREA_RECORD;
+            let is_indoor = area_file.get(at..at + AREA_RECORD)
+                .map(|record| record[6] != 0)
+                .unwrap_or(true); // Unknown records are reserved conservatively.
+            (is_indoor == target_indoor).then(|| building_slot_index(entry.area))
+        })
+        .collect();
+    let model_count = archive_visible_count(bridge, model_archive)?;
+    let texture_count = archive_visible_count(bridge, texture_archive)?;
+    let slot_limit = (AREA_RECORD_COUNT - AREA_SEASON_END as usize)
+        .min(model_count)
+        .min(texture_count);
+    let mut chosen_slot = None;
+    const RESERVED_AREA_IDS: [u16; 5] = [210, 211, 212, 244, 256];
+    for slot in 0..slot_limit {
+        let candidate_area = AREA_SEASON_END + slot as u16;
+        // The field code has special cases for these house/center/gate IDs.
+        if RESERVED_AREA_IDS.contains(&candidate_area)
+            || used_slots.contains(&slot)
+            || zones.iter().any(|entry| entry.area == candidate_area)
+        {
+            continue;
+        }
+        // Do not take over a member override that the user created by hand.
+        if project.member(model_archive, slot).is_some()
+            || project.member(texture_archive, slot).is_some()
+        {
+            continue;
+        }
+        let candidate_at = (candidate_area as usize) * AREA_RECORD;
+        let target_row = area_file.get(candidate_at..candidate_at + AREA_RECORD);
+        let base_row = base_area_file.get(candidate_at..candidate_at + AREA_RECORD);
+        if target_row.is_none() || target_row != base_row {
+            continue; // Preserve a custom area row already edited by the user.
+        }
+        chosen_slot = Some(slot);
+        break;
+    }
+    let slot = chosen_slot.ok_or_else(|| Error::BadPath(
+        "no unused building-set slot remains. Independent environments need an unreferenced slot among Black/White's 282 fixed area records.".into()
+    ))?;
+    let area_id = AREA_SEASON_END as usize + slot;
+    if area_id >= AREA_RECORD_COUNT {
+        return Err(Error::BadPath("no dedicated area-table record remains".into()));
+    }
+
+    let placed = props::props(bridge, zone_id)?;
+    let incompatible_models = props::model_compatibility_issues(
+        bridge, source_area, source_area, &placed
+    )?;
+    if !incompatible_models.is_empty() {
+        return Err(Error::BadPath(format!(
+            "cannot copy this environment because placed models have unresolved source textures: {}",
+            incompatible_models.into_iter().take(4).collect::<Vec<_>>().join(", ")
+        )));
+    }
+
+    // The copied ground bank must render every mesh already on this map.
+    // Imported ground chunks are included because their texture names are
+    // discovered from the current chunk members.
+    let mut required_ground: Vec<String> = ground_materials(bridge, zone_id)?.into_iter().collect();
+    required_ground.sort();
+    required_ground.dedup();
+    let ground_bank = bridge.member(Member {
+        arc: GROUND_TEXTURES,
+        index: source_ground_set as usize,
+    })?;
+    if !crate::g3d::find_tex0(&ground_bank).iter()
+        .any(|block| crate::g3d::Tex0::parse(block).is_some())
+    {
+        return Err(Error::Format("selected season's ground texture set is not a readable BTX0".into()));
+    }
+    crate::g3d::validate_btx0_textures(&ground_bank, &required_ground)
+        .map_err(|reason| Error::BadPath(format!(
+            "the selected season's ground texture bank cannot render this map: {reason}"
+        )))?;
+
+    let source_models = bridge.member(Member {
+        arc: model_archive,
+        index: source_location.model_member,
+    })?;
+    let source_building_textures = bridge.member(Member {
+        arc: texture_archive,
+        index: source_location.texture_member,
+    })?;
+    if !crate::g3d::find_tex0(&source_building_textures).iter()
+        .any(|block| crate::g3d::Tex0::parse(block).is_some())
+    {
+        return Err(Error::Format("source building texture set is not a readable BTX0".into()));
+    }
+    let new_ground_set = next_member_index(bridge, GROUND_TEXTURES)?;
+    let new_ground_set_u16 = u16::try_from(new_ground_set)
+        .map_err(|_| Error::BadPath("no additional ground texture-set IDs remain".into()))?;
+
+    // The new area ID is in 0xD2..281, which the game treats as a
+    // non-seasonal area. Preserve the chosen season's animation, lighting,
+    // indoor/outdoor and other flags as the starting environment.
+    let record_at = area_id * AREA_RECORD;
+    area_file[record_at..record_at + AREA_RECORD].copy_from_slice(&source_record);
+    area_file[record_at + 2..record_at + 4]
+        .copy_from_slice(&new_ground_set_u16.to_le_bytes());
+
+    // Write all dependencies first. Until the zone header is redirected, the
+    // new area record and its fresh set members are unreachable from the map.
+    crate::catalog::write_member(
+        bridge,
+        Member { arc: GROUND_TEXTURES, index: new_ground_set },
+        &ground_bank,
+    )?;
+    crate::catalog::write_member(
+        bridge,
+        Member { arc: model_archive, index: slot },
+        &source_models,
+    )?;
+    crate::catalog::write_member(
+        bridge,
+        Member { arc: texture_archive, index: slot },
+        &source_building_textures,
+    )?;
+    bridge.write_file("a/0/1/3", &area_file)?;
+
+    let headers_member = Member { arc: ZONE_HEADERS, index: 0 };
+    let mut headers = bridge.member(headers_member)?;
+    let header_at = zone_id * ZONE_RECORD + 2;
+    let header = headers.get_mut(header_at..header_at + 2)
+        .ok_or_else(|| Error::Missing(format!("zone {zone_id}")))?;
+    header.copy_from_slice(&(area_id as u16).to_le_bytes());
+    crate::catalog::write_member(bridge, headers_member, &headers)?;
+    Ok(area_id as u16)
 }
 
 fn seasonal_texture_sets(bridge: &Bridge, zone: usize) -> Result<Vec<usize>, Error> {
@@ -198,6 +401,7 @@ pub fn import_ground_chunk_textures(
     target_zone: usize,
     source_zone: usize,
     source_chunk: usize,
+    source_season: usize,
 ) -> Result<(), Error> {
     let zones = world::zones(bridge)?;
     let target_area = zones.get(target_zone)
@@ -205,6 +409,9 @@ pub fn import_ground_chunk_textures(
     let source_area = zones.get(source_zone)
         .ok_or_else(|| Error::Missing(format!("zone {source_zone}")))?.area;
     let required_set = ground_chunk_materials(bridge, source_chunk)?;
+    if source_season > 3 {
+        return Err(Error::BadPath("season must be between 0 (spring) and 3 (winter)".into()));
+    }
     if required_set.is_empty() {
         return Ok(());
     }
@@ -218,8 +425,16 @@ pub fn import_ground_chunk_textures(
     }
 
     let mut staged = BTreeMap::<usize, Vec<u8>>::new();
-    for (season, &target_set) in target_sets.iter().enumerate() {
-        let source_set = source_sets[season.min(source_sets.len() - 1)];
+    for (target_season, &target_set) in target_sets.iter().enumerate() {
+        // A dedicated area has one fixed texture bank. Copy the season the
+        // editor is displaying; built-in seasonal areas receive all four
+        // corresponding source banks, as before.
+        let source_season_index = if target_sets.len() == 1 {
+            source_season
+        } else {
+            target_season
+        };
+        let source_set = source_sets[source_season_index.min(source_sets.len() - 1)];
         let source_bytes = bridge.member(Member { arc: GROUND_TEXTURES, index: source_set })?;
         let target_bytes = match staged.get(&target_set) {
             Some(bytes) => bytes.clone(),
@@ -374,6 +589,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dedicated_area_records_map_to_their_own_building_slots() {
+        assert_eq!(building_slot_index(0), 0);
+        assert_eq!(building_slot_index(1), 0);
+        assert_eq!(building_slot_index(2), 0);
+        assert_eq!(building_slot_index(5), 0);
+        assert_eq!(building_slot_index(6), 1);
+        assert_eq!(building_slot_index(209), 51);
+        assert_eq!(building_slot_index(210), 0);
+        assert_eq!(building_slot_index(244), 34);
+        assert_eq!(building_slot_index(281), 71);
+    }
+
+    #[test]
     fn seasonal_areas_collapse_to_their_four_record_base() {
         assert_eq!(canonical_area(2), 2);
         assert_eq!(canonical_area(5), 2);
@@ -408,8 +636,7 @@ fn themes_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<MapTheme>, Error>
     let headers = bridge.member(Member { arc: ZONE_HEADERS, index: 0 })?;
     let current = rd16(&headers, zone * ZONE_RECORD + 2)
         .ok_or_else(|| Error::Missing(format!("zone {zone}")))?;
-    let area_file = bridge.source().read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+    let area_file = bridge.read_file("a/0/1/3")?;
     let zones = world::zones(bridge)?;
     let labels = area_names(&zones);
     let required = ground_materials(bridge, zone)?;

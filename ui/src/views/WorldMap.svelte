@@ -282,8 +282,8 @@
     const height = Number(resizeHeight);
     if (!setup || resizingMap || readOnly) return;
     if (!Number.isInteger(width) || !Number.isInteger(height)
-      || width < 1 || height < 1 || width > 32 || height > 32) {
-      placeError = "Map width and height must each be between 1 and 32 chunks.";
+      || width < 1 || height < 1 || width > 30 || height > 30) {
+      placeError = "Map width and height must each be between 1 and 30 chunks.";
       return;
     }
     const oldWidth = Math.max(1, Math.ceil(setup.width / 32));
@@ -433,13 +433,13 @@
             <span class="muted">Current 3D footprint</span>
           </div>
           <div class="field">
-            <span>Map size (32 × 32 tile chunks)</span>
+            <span>Map size (32 × 32 tile chunks; matrix limit 30 × 30)</span>
             <div class="resize-fields">
-              <label><span>Width</span><input type="number" min="1" max="32" bind:value={resizeWidth} disabled={readOnly || resizingMap} /></label>
-              <label><span>Height</span><input type="number" min="1" max="32" bind:value={resizeHeight} disabled={readOnly || resizingMap} /></label>
+              <label><span>Width</span><input type="number" min="1" max="30" bind:value={resizeWidth} disabled={readOnly || resizingMap} /></label>
+              <label><span>Height</span><input type="number" min="1" max="30" bind:value={resizeHeight} disabled={readOnly || resizingMap} /></label>
             </div>
           </div>
-          <p class="muted small">New cells copy this map's ground style and start without objects. Each chunk is independent, so painting and building placement stay local. Shrinking is blocked if it would cut off an NPC, warp, sign, or trigger.</p>
+          <p class="muted small">New cells copy this map's ground style and start without objects. Each chunk is independent, so painting and building placement stay local. Shrinking is blocked if it would cut off a map event, placed building/object, or the player start position.</p>
           <div class="row-actions">
             <button onclick={saveLocationName} disabled={readOnly || savingLocation || !locationName.trim() || locationName.trim() === selected.place}>
               {savingLocation ? "Saving..." : "Rename shared location"}

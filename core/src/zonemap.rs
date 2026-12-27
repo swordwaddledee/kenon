@@ -50,6 +50,70 @@ pub(crate) fn chunk_grid(bytes: &[u8]) -> Option<(usize, u16, u16)> {
     }
 }
 
+fn prop_footprint_fits(
+    prop: &crate::props::Prop,
+    footprint: &crate::maprender::PropInfo,
+    map_width: f32,
+    map_height: f32,
+) -> bool {
+    if !prop.x.is_finite() || !prop.z.is_finite() || !prop.rot.is_finite() {
+        return false;
+    }
+    let angle = prop.rot.to_radians();
+    let (sin, cos) = (angle.sin(), angle.cos());
+    let x0 = footprint.min[0] / 16.0;
+    let x1 = footprint.max[0] / 16.0;
+    let z0 = footprint.min[2] / 16.0;
+    let z1 = footprint.max[2] / 16.0;
+    if ![x0, x1, z0, z1].iter().all(|value| value.is_finite()) {
+        return false;
+    }
+
+    // Include both rotation signs. The archive stores a model rotation but
+    // not an origin convention; the union safely handles either handedness.
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for x in [x0, x1] {
+        for z in [z0, z1] {
+            for sign in [-1.0f32, 1.0] {
+                let rx = x * cos - sign * z * sin;
+                let rz = sign * x * sin + z * cos;
+                left = left.min(prop.x + rx);
+                right = right.max(prop.x + rx);
+                top = top.min(prop.z + rz);
+                bottom = bottom.max(prop.z + rz);
+            }
+        }
+    }
+    left >= -0.001 && top >= -0.001
+        && right <= map_width + 0.001
+        && bottom <= map_height + 0.001
+}
+
+/// Check a zone-header start coordinate in both observed tile-coordinate
+/// conventions: zone-local tiles and absolute matrix tiles. If both are
+/// plausible, require both interpretations to remain inside the new bounds.
+fn start_axis_fits(value: i32, origin_chunks: usize, old_chunks: usize, new_chunks: usize) -> bool {
+    if value < 0 {
+        return true; // rail maps use these fields for rail coordinates
+    }
+    let origin = (origin_chunks * CHUNK_TILES) as i32;
+    let old_extent = (old_chunks * CHUNK_TILES) as i32;
+    let new_extent = (new_chunks * CHUNK_TILES) as i32;
+    if value < old_extent && value >= new_extent {
+        return false;
+    }
+    if value >= origin && value < origin + old_extent
+        && value - origin >= new_extent
+    {
+        return false;
+    }
+    // Values outside either tile range are treated as rail metadata.
+    true
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
@@ -257,7 +321,7 @@ pub fn resize_zone(
     width_chunks: usize,
     height_chunks: usize,
 ) -> Result<u16, Error> {
-    const MAX_CHUNKS: usize = 32;
+    const MAX_CHUNKS: usize = 30;
     if width_chunks == 0 || height_chunks == 0
         || width_chunks > MAX_CHUNKS || height_chunks > MAX_CHUNKS
     {
@@ -308,7 +372,8 @@ pub fn resize_zone(
         )));
     }
 
-    // Do not let a smaller footprint strand an NPC, warp, sign or trigger.
+    // Do not let a smaller footprint strand an NPC, warp, sign, trigger,
+    // placed model or the player's start location.
     if width_chunks < old_width || height_chunks < old_height {
         let current_map = zone_map(bridge, zone_id)?;
         let new_width = (width_chunks * CHUNK_TILES) as i32;
@@ -325,6 +390,38 @@ pub fn resize_zone(
                     event.kind, event.index + 1
                 )));
             }
+        }
+
+        for prop in crate::props::props(bridge, zone_id)? {
+            let footprint = crate::maprender::prop_info(bridge, zone_id, prop.model)
+                .map_err(|error| Error::BadPath(format!(
+                    "cannot safely shrink this map: could not determine the footprint of placed model {} ({error})",
+                    prop.model
+                )))?;
+            if !prop_footprint_fits(
+                &prop,
+                &footprint,
+                new_width as f32,
+                new_height as f32,
+            ) {
+                return Err(Error::BadPath(format!(
+                    "cannot shrink this map: placed model {} at ({:.1}, {:.1}) would fall outside the new footprint",
+                    prop.model, prop.x, prop.z
+                )));
+            }
+        }
+
+        let headers = bridge.member(Member { arc: ZONE_HEADERS, index: 0 })?;
+        let header_at = zone_id * ZONE_RECORD;
+        let start_x = rd32(&headers, header_at + 0x24).unwrap_or(u32::MAX) as i32;
+        let start_z = rd32(&headers, header_at + 0x2C).unwrap_or(u32::MAX) as i32;
+        if start_x >= 0 && start_z >= 0
+            && (!start_axis_fits(start_x, min_x, old_width, width_chunks)
+                || !start_axis_fits(start_z, min_z, old_height, height_chunks))
+        {
+            return Err(Error::BadPath(format!(
+                "cannot shrink this map: the player start position ({start_x}, {start_z}) would fall outside the new footprint"
+            )));
         }
     }
 
@@ -448,6 +545,7 @@ pub fn stamp_ground_chunk(
     source_zone: usize,
     source_x: usize,
     source_z: usize,
+    season: usize,
 ) -> Result<u16, Error> {
     let zones = world::zones(bridge)?;
     let zone = zones.get(zone_id)
@@ -524,6 +622,7 @@ pub fn stamp_ground_chunk(
         zone_id,
         source_zone,
         source_chunk,
+        season,
     )?;
 
     // The dependencies are available before the new chunk becomes reachable.
@@ -1354,6 +1453,41 @@ mod ground_stamp_tests {
         bytes[start..end].copy_from_slice(objects);
         bytes[end..].copy_from_slice(trailing);
         bytes
+    }
+
+    #[test]
+    fn rotated_prop_bounds_cannot_be_cut_off_by_resize() {
+        let prop = crate::props::Prop {
+            chunk: 0,
+            index: 0,
+            x: 29.0,
+            z: 16.0,
+            y: 0.0,
+            rot: 0.0,
+            model: 1,
+        };
+        let footprint = crate::maprender::PropInfo {
+            zone: 0,
+            model: 1,
+            width: 4.0,
+            depth: 2.0,
+            height: 1.0,
+            min: [0.0, 0.0, -16.0],
+            max: [64.0, 16.0, 16.0],
+        };
+        assert!(!prop_footprint_fits(&prop, &footprint, 32.0, 32.0));
+        let safe = crate::props::Prop { x: 10.0, z: 10.0, ..prop };
+        assert!(prop_footprint_fits(&safe, &footprint, 32.0, 32.0));
+    }
+
+    #[test]
+    fn start_coordinates_are_checked_in_local_and_matrix_space() {
+        assert!(start_axis_fits(5, 1, 2, 1));
+        assert!(!start_axis_fits(50, 1, 2, 1));
+        assert!(start_axis_fits(37, 1, 2, 2));
+        assert!(!start_axis_fits(70, 1, 2, 1));
+        assert!(start_axis_fits(-1, 1, 2, 1));
+        assert!(start_axis_fits(99, 1, 2, 1)); // outside tile range: likely rail metadata
     }
 
     #[test]

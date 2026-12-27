@@ -543,6 +543,29 @@
     }
   }
 
+  async function createIndependentEnvironment() {
+    if (readOnly || busy || !map) return;
+    const previousArea = map.zone.area;
+    busy = true;
+    error = null;
+    try {
+      const area = await invoke<number>("create_custom_environment", {
+        zone: current,
+        season,
+      });
+      undo = [...undo.slice(-99), { t: "theme", previous: previousArea }];
+      renderStamp++;
+      await load();
+      onSaved();
+      play("decide");
+    } catch (err) {
+      error = `Could not create an independent environment: ${String(err)}`;
+      play("cancel");
+    } finally {
+      busy = false;
+    }
+  }
+
   async function loadProps() {
     const zone = current;
     try {
@@ -715,8 +738,8 @@
     busy = true;
     error = null;
     try {
-      // Import required texture/palette dependencies into this environment's
-      // seasonal ground banks before making the new chunk reachable.
+      // Import dependencies into seasonal banks, or into a dedicated area's
+      // one fixed bank using the season currently selected in the editor.
       const previous = await invoke<number>("stamp_ground_chunk", {
         zone: current,
         targetX,
@@ -724,6 +747,7 @@
         sourceZone,
         sourceX,
         sourceZ,
+        season,
       });
       undo = [...undo.slice(-99), { t: "matrix", previous }];
       adding = null;
@@ -2096,6 +2120,14 @@
         {/if}
       </select>
     </label>
+    {#if !readOnly}
+      <button
+        class="quiet"
+        disabled={busy || !map}
+        title="Copy the selected season into an unused, map-specific environment slot. The new environment uses the same textures in every season."
+        onclick={createIndependentEnvironment}
+      >Make independent</button>
+    {/if}
     <div class="spacer"></div>
     {#if renderOk}
       <div class="seg" role="radiogroup" aria-label="Look">

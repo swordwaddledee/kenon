@@ -363,11 +363,11 @@ pub struct PropAsset {
 }
 
 #[derive(Clone, Copy)]
-struct BuildingLocation {
-    model_archive: u16,
-    model_member: usize,
-    texture_archive: u16,
-    texture_member: usize,
+pub(crate) struct BuildingLocation {
+    pub(crate) model_archive: u16,
+    pub(crate) model_member: usize,
+    pub(crate) texture_archive: u16,
+    pub(crate) texture_member: usize,
 }
 
 fn area_for_zone(bridge: &Bridge, zone: usize) -> Result<u16, Error> {
@@ -375,9 +375,16 @@ fn area_for_zone(bridge: &Bridge, zone: usize) -> Result<u16, Error> {
     rd16(&headers, zone * 48 + 2).ok_or_else(|| Error::Missing(format!("zone {zone}")))
 }
 
-fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLocation, Error> {
-    let area_file = bridge.source().read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
+fn visible_member_count(bridge: &Bridge, archive: u16) -> Result<usize, Error> {
+    let base = bridge.base_archive(archive)?.len();
+    let project = bridge.project()
+        .and_then(|project| project.last_member(archive))
+        .map_or(0, |last| last.saturating_add(1));
+    Ok(base.max(project))
+}
+
+pub(crate) fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLocation, Error> {
+    let area_file = bridge.read_file("a/0/1/3")?;
     let rec = area_file.get(area as usize * 10..area as usize * 10 + 10)
         .ok_or_else(|| Error::Missing(format!("area {area}")))?;
     let indoor = rec[6] != 0;
@@ -386,7 +393,7 @@ fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLocation, Err
     } else {
         (BUILDINGS_OUTDOOR, 177)
     };
-    let count = bridge.base_archive(model_archive)?.len();
+    let count = visible_member_count(bridge, model_archive)?;
     let wanted = if area >= 0xD2 {
         area as usize - 0xD2
     } else if area >= 2 {
