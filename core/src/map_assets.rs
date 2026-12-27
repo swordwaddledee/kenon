@@ -180,11 +180,16 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
     // chunk. The per-chunk scan then becomes a set-subset check.
     let mut candidate_textures: Vec<(u16, HashSet<String>)> = Vec::new();
     for theme in &candidate_themes {
-        let mut available = HashSet::new();
+        // A ground texture must exist in every season, not merely somewhere
+        // in the four seasonal archives. Intersect the sets to enforce that.
+        let mut available: Option<HashSet<String>> = None;
         let mut complete = true;
         for set in seasonal_texture_sets_for_area(bridge, theme.area)? {
             match texture_names(bridge, set) {
-                Ok(names) => available.extend(names),
+                Ok(names) => match &mut available {
+                    Some(intersection) => intersection.retain(|name| names.contains(name)),
+                    None => available = Some(names),
+                },
                 Err(_) => {
                     complete = false;
                     break;
@@ -192,7 +197,7 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
             }
         }
         if complete {
-            candidate_textures.push((theme.area, available));
+            candidate_textures.push((theme.area, available.unwrap_or_default()));
         }
     }
     let preferred_area = canonical_area(current_area);
