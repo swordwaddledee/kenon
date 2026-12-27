@@ -78,6 +78,7 @@
     environmentArea: number | null;
     compatible: boolean;
     importable: boolean;
+    importBlocker: string | null;
     requiresTextureImport: string[];
     missingSourceTextures: string[];
     missingTextures: string[];
@@ -2207,7 +2208,7 @@
               {#each unavailablePropLibrary.slice(0, 30) as p (`${p.sourceArea}:${p.model}`)}
                 <li>
                   <strong>{p.name || `Model ${p.model}`}</strong>
-                  <span class="muted"> · {p.sourceName} · missing from source bank: {p.missingSourceTextures.slice(0, 3).join(", ")}{p.missingSourceTextures.length > 3 ? "…" : ""}</span>
+                  <span class="muted"> · {p.sourceName} · {p.importBlocker ?? "Source texture dependencies are unavailable"}</span>
                 </li>
               {/each}
             </ul>

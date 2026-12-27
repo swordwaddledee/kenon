@@ -258,22 +258,25 @@ impl<'a> Tex0<'a> {
             return decode(t, texel, &[]);
         }
         let need = t.format.colors() * 2;
-        let pal_at = |p: &PaletteInfo| -> &[u8] {
-            let start = p.offset.min(self.pal.len());
-            &self.pal[start..(start + need).min(self.pal.len())]
-        };
         let wanted = format!("{}_pl", t.name);
-        if let Some(p) = self.palettes.iter().find(|p| p.name == wanted) {
-            return decode(t, texel, pal_at(p));
+        if let Some(palette) = self.palettes.iter().find(|p| p.name == wanted) {
+            return decode(t, texel, palette_extent(self, palette, need)?);
         }
-        // Otherwise the palette that covers every index the texture uses.
-        let used = max_index(t, texel);
-        self.palettes
-            .iter()
-            .filter(|p| pal_at(p).len() / 2 > used)
-            .min_by_key(|p| (pal_at(p).len() / 2).abs_diff(t.format.colors()))
-            .or_else(|| self.palettes.first())
-            .and_then(|p| decode(t, texel, pal_at(p)))
+        // The game tries each unnamed palette candidate, preferring the
+        // one with the fewest out-of-range pixels and then the closest fit.
+        let mut best: Option<(usize, usize, Rgba)> = None;
+        for palette in &self.palettes {
+            let Some(bytes) = palette_extent(self, palette, need) else { continue };
+            let Some(image) = decode(t, texel, bytes) else { continue };
+            let invalid = invalid_palette_pixels(&image);
+            let fit = t.format.colors().abs_diff(bytes.len() / 2);
+            if best.as_ref().is_none_or(|(old_invalid, old_fit, _)| {
+                invalid < *old_invalid || (invalid == *old_invalid && fit < *old_fit)
+            }) {
+                best = Some((invalid, fit, image));
+            }
+        }
+        best.map(|(_, _, image)| image)
     }
 }
 
@@ -322,32 +325,88 @@ fn texture_bytes<'a>(tex: &'a Tex0<'a>, info: &TextureInfo) -> Option<&'a [u8]> 
     tex.texel.get(info.offset..info.offset.checked_add(size)?)
 }
 
-fn palette_extent<'a>(tex: &'a Tex0<'a>, palette: &'a PaletteInfo) -> Option<&'a [u8]> {
-    // Palette records do not carry an independent length. A texture's
-    // format determines the number of required halfwords; multiple names
-    // in one dictionary may intentionally share the same data offset.
-    tex.pal.get(palette.offset..)
+fn palette_extent<'a>(tex: &'a Tex0<'a>, palette: &'a PaletteInfo, need: usize) -> Option<&'a [u8]> {
+    let start = palette.offset;
+    let end = start.checked_add(need)?.min(tex.pal.len());
+    (start < tex.pal.len()).then(|| &tex.pal[start..end])
 }
 
+fn invalid_palette_pixels(image: &Rgba) -> usize {
+    image.pixels.chunks_exact(4)
+        .filter(|pixel| pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 255 && pixel[3] == 255)
+        .count()
+}
+
+/// Resolve a usable palette exactly as the game's asset decoder does.
+/// Partial palette data is zero-padded after confirming all texel indices
+/// used by this texture resolve; the missing entries are never referenced.
 fn palette_for_texture<'a>(
     tex: &'a Tex0<'a>,
     info: &TextureInfo,
     texel: &[u8],
-) -> Option<(&'a PaletteInfo, &'a [u8])> {
+) -> Option<(&'a PaletteInfo, Vec<u8>)> {
     let wanted = format!("{}_pl", info.name);
     let need = info.format.colors().checked_mul(2)?;
+    let pad = |bytes: &[u8]| {
+        let mut copy = bytes.to_vec();
+        copy.resize(need, 0);
+        copy
+    };
     if let Some(palette) = tex.palettes.iter().find(|p| p.name == wanted) {
-        let bytes = palette_extent(tex, palette)?;
-        return (bytes.len() >= need).then_some((palette, &bytes[..need]));
+        let available = palette_extent(tex, palette, need)?;
+        let image = decode(info, texel, available)?;
+        if invalid_palette_pixels(&image) != 0 {
+            return None;
+        }
+        return Some((palette, pad(available)));
     }
-    let used = max_index(info, texel);
-    tex.palettes.iter()
-        .filter_map(|palette| {
-            let bytes = palette_extent(tex, palette)?;
-            (bytes.len() >= need && bytes.len() / 2 > used).then_some((palette, bytes))
-        })
-        .min_by_key(|(_, bytes)| (bytes.len() / 2).abs_diff(info.format.colors()))
-        .map(|(palette, bytes)| (palette, &bytes[..need]))
+
+    // Eidos tests all candidates: most valid pixels wins, then palette
+    // length closest to the format's full index range. First ROM entry wins ties.
+    let mut best: Option<(&PaletteInfo, Vec<u8>, usize, usize)> = None;
+    for palette in &tex.palettes {
+        let Some(available) = palette_extent(tex, palette, need) else { continue };
+        let Some(image) = decode(info, texel, available) else { continue };
+        let invalid = invalid_palette_pixels(&image);
+        let fit = info.format.colors().abs_diff(available.len() / 2);
+        if best.as_ref().is_none_or(|(_, _, old_invalid, old_fit)| {
+            invalid < *old_invalid || (invalid == *old_invalid && fit < *old_fit)
+        }) {
+            best = Some((palette, pad(available), invalid, fit));
+        }
+    }
+    best.filter(|(_, _, invalid, _)| *invalid == 0)
+        .map(|(palette, bytes, _, _)| (palette, bytes))
+}
+
+/// Check the source-side dependencies before advertising a model as importable.
+pub fn validate_btx0_textures(source: &[u8], required: &[String]) -> Result<(), String> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let block = btx0_tex0(source)?;
+    let tex = Tex0::parse(block).ok_or("source TEX0 dictionaries or offsets are invalid")?;
+    for name in required {
+        let index = tex.textures.iter().position(|info| info.name == *name)
+            .ok_or_else(|| format!("source texture bank does not contain required texture {name}"))?;
+        let info = &tex.textures[index];
+        if info.format == Format::Compressed {
+            return Err(format!("{name}: 4x4-compressed textures cannot yet be imported safely"));
+        }
+        if info.format == Format::None || texture_bytes(&tex, info).is_none() {
+            return Err(format!("{name}: source texture data is unsupported or truncated"));
+        }
+        if info.format != Format::Direct {
+            let texel = texture_bytes(&tex, info).ok_or_else(|| format!("{name}: source texels are truncated"))?;
+            if palette_for_texture(&tex, info, texel).is_none() {
+                return Err(format!("{name}: source palette is missing, truncated, or has invalid colour indices"));
+            }
+        }
+        if tex.decode(index).is_none() {
+            return Err(format!("{name}: source texture cannot be decoded"));
+        }
+    }
+    Ok(())
 }
 
 fn texture_images_equal(a: &Rgba, b: &Rgba, width: usize, height: usize) -> bool {
@@ -552,13 +611,16 @@ pub fn merge_btx0(
         if source_info.format != Format::Direct {
             let (source_palette, palette_bytes) = palette_for_texture(
                 &source_tex, source_info, source_pixels
-            ).ok_or_else(|| format!("{name}: source palette is missing or too short"))?;
+            ).ok_or_else(|| format!("{name}: source palette is missing or cannot resolve the texture's indices"))?;
             let alias_name = format!("{}_pl", name);
             if let Some(existing) = destination_tex.palettes.iter().find(|p| p.name == alias_name) {
-                let current = palette_extent(&destination_tex, existing)
+                let current = palette_extent(&destination_tex, existing, palette_bytes.len())
                     .ok_or_else(|| format!("palette {alias_name} is truncated"))?;
-                if current.len() < palette_bytes.len() || &current[..palette_bytes.len()] != palette_bytes {
-                    return Err(format!("palette name conflict for {alias_name}: destination colours differ"));
+                if existing.record[2..] != source_palette.record[2..]
+                    || current.len() < palette_bytes.len()
+                    || current != palette_bytes.as_slice()
+                {
+                    return Err(format!("palette name conflict for {alias_name}: destination colours or flags differ"));
                 }
             } else {
                 align_eight(&mut palette_data);
@@ -626,24 +688,6 @@ pub fn merge_btx0(
     output.extend_from_slice(&20u32.to_le_bytes());
     output.extend_from_slice(&block);
     Ok(Some(output))
-}
-
-/// The highest colour index a paletted texture uses.
-fn max_index(t: &TextureInfo, texel: &[u8]) -> usize {
-    let n = t.width * t.height;
-    match t.format {
-        Format::Pal4 => (0..n)
-            .map(|i| (texel[i / 4] >> ((i % 4) * 2) & 3) as usize)
-            .max(),
-        Format::Pal16 => (0..n)
-            .map(|i| (texel[i / 2] >> ((i % 2) * 4) & 15) as usize)
-            .max(),
-        Format::Pal256 => texel.iter().map(|&b| b as usize).max(),
-        Format::A3i5 => texel.iter().map(|&b| (b & 0x1F) as usize).max(),
-        Format::A5i3 => texel.iter().map(|&b| (b & 7) as usize).max(),
-        _ => Some(0),
-    }
-    .unwrap_or(0)
 }
 
 fn color(pal: &[u8], i: usize) -> [u8; 3] {
@@ -796,7 +840,7 @@ mod tests {
     }
 
 
-    fn sample_named(name: &str, colors: [u16; 4]) -> Vec<u8> {
+    fn sample_named_with_palette(name: &str, palette_name: &str, colors: [u16; 4]) -> Vec<u8> {
         let mut file = sample();
         let block = 20usize;
         let texture_dict_size = rd16(&file, block + 0x3E).unwrap() as usize;
@@ -804,7 +848,6 @@ mod tests {
         let palette_dict_at = block + 0x3C + texture_dict_size;
         let palette_dict_size = rd16(&file, palette_dict_at + 2).unwrap() as usize;
         let palette_name_at = block + palette_dict_at + palette_dict_size - 16;
-        let palette_name = format!("{name}_pl");
         file[texture_name_at..texture_name_at + 16].fill(0);
         file[texture_name_at..texture_name_at + name.len()].copy_from_slice(name.as_bytes());
         file[palette_name_at..palette_name_at + 16].fill(0);
@@ -815,6 +858,10 @@ mod tests {
             file[at..at + 2].copy_from_slice(&color.to_le_bytes());
         }
         file
+    }
+
+    fn sample_named(name: &str, colors: [u16; 4]) -> Vec<u8> {
+        sample_named_with_palette(name, &format!("{name}_pl"), colors)
     }
 
     fn patricia_entry(names: &[String], raw: &[u8], query: &str) -> Option<usize> {
@@ -858,6 +905,23 @@ mod tests {
         assert_eq!(actual.get(1, 0), expected.get(1, 0));
         assert_eq!(actual.get(2, 0), expected.get(2, 0));
         assert!(merge_btx0(&merged, &source, &["u".to_string()]).unwrap().is_none());
+    }
+
+    #[test]
+    fn imports_a_fallback_palette_as_a_canonical_texture_palette() {
+        let destination = sample_named("t", [0, 0x001F, 0x03E0, 0x7C00]);
+        let source = sample_named_with_palette(
+            "u",
+            "shared_pal",
+            [0, 0x7C00, 0x03E0, 0x001F],
+        );
+        let merged = merge_btx0(&destination, &source, &["u".to_string()]).unwrap().unwrap();
+        let parsed = Tex0::parse(find_tex0(&merged)[0]).unwrap();
+        assert!(parsed.palettes.iter().any(|p| p.name == "u_pl"));
+        let source_image = Tex0::parse(find_tex0(&source)[0]).unwrap().decode(0).unwrap();
+        let merged_image = parsed.decode(1).unwrap();
+        assert_eq!(merged_image.get(1, 0), source_image.get(1, 0));
+        assert_eq!(merged_image.get(2, 0), source_image.get(2, 0));
     }
 
     #[test]

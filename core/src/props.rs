@@ -353,6 +353,8 @@ pub struct PropAsset {
     pub compatible: bool,
     /// Every required model texture exists and decodes in the source bank.
     pub importable: bool,
+    /// Why this model cannot be imported, when its source dependencies are incomplete or unsupported.
+    pub import_blocker: Option<String>,
     /// Textures that will be added to the current map's building texture bank.
     pub requires_texture_import: Vec<String>,
     /// Required textures absent even from the source model's own bank.
@@ -500,6 +502,10 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
         let Ok(location) = building_location(bridge, area) else { continue };
         let Ok(set) = bridge.member(Member { arc: location.model_archive, index: location.model_member }) else { continue };
         let source_name = names_by_area.get(&area).cloned().unwrap_or_else(|| format!("Area {area}"));
+        let source_texture_bank = bridge.member(Member {
+            arc: location.texture_archive,
+            index: location.texture_member,
+        }).ok();
         let source_textures = texture_names(
             bridge,
             location.texture_archive,
@@ -524,6 +530,23 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 missing.dedup();
                 missing
             };
+            let mut import_blocker = if missing_source_textures.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "missing from source texture bank: {}",
+                    missing_source_textures.join(", ")
+                ))
+            };
+            if import_blocker.is_none() && !model.textures.is_empty() {
+                import_blocker = match &source_texture_bank {
+                    Some(bank) => crate::g3d::validate_btx0_textures(
+                        bank,
+                        &model.textures.iter().cloned().collect::<Vec<_>>(),
+                    ).err(),
+                    None => Some("could not read the source building texture bank".into()),
+                };
+            }
             let mut environment_area = None;
             for (candidate_area, available) in &target_textures_by_area {
                 if model.textures.iter().all(|name| available.contains(name)) {
@@ -540,7 +563,8 @@ fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>,
                 source_name: source_name.clone(),
                 environment_area,
                 compatible: environment_area.is_some(),
-                importable: missing_source_textures.is_empty(),
+                importable: import_blocker.is_none(),
+                import_blocker,
                 requires_texture_import: missing_current.clone(),
                 missing_source_textures,
                 missing_textures: if environment_area.is_some() {
