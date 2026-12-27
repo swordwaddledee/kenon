@@ -1117,8 +1117,11 @@ mod tests {
                 break;
             }
             parent = child;
+            // Follow the branch bit of the node we just reached, not the
+            // previous node. The production insertion traversal does this.
+            let branch_bit = raw[parent * 4] as usize;
             child = raw[parent * 4
-                + if name_bit(&name, parent_bit as usize) {
+                + if name_bit(&name, branch_bit) {
                     2
                 } else {
                     1
