@@ -135,9 +135,15 @@ pub struct GroundAsset {
     pub source_x: usize,
     pub source_z: usize,
     pub source_name: String,
-    /// An existing environment which supports the current map and this chunk.
+    /// An existing environment that would support this chunk without imports, if any.
     pub environment_area: Option<u16>,
     pub compatible: bool,
+    /// The source ground texture banks contain decodable resources for this chunk.
+    pub importable: bool,
+    /// Why the source ground chunk's texture dependencies cannot be imported.
+    pub import_blocker: Option<String>,
+    /// Textures missing from at least one seasonal bank of the current environment.
+    pub requires_texture_import: Vec<String>,
     pub missing_textures: Vec<String>,
 }
 
@@ -155,9 +161,90 @@ pub fn ground_chunk_compatibility(
     ground_chunk_missing_for_area(bridge, area, source_chunk)
 }
 
-/// Every reusable full-size ground chunk in the ROM. Incompatible entries
-/// are retained with their missing material names so the user can see what
-/// must be solved by changing the environment.
+
+/// Verify that every source season has the texture/palette resources used
+/// by this chunk. The destination banks are checked again when stamping.
+fn source_ground_texture_blocker(
+    bridge: &Bridge,
+    area: u16,
+    required: &[String],
+) -> Option<String> {
+    if required.is_empty() {
+        return None;
+    }
+    let sets = match seasonal_texture_sets_for_area(bridge, area) {
+        Ok(sets) => sets,
+        Err(error) => return Some(format!("source seasonal texture sets are unavailable: {error}")),
+    };
+    for (season, set) in sets.into_iter().enumerate() {
+        let bytes = match bridge.member(Member { arc: GROUND_TEXTURES, index: set }) {
+            Ok(bytes) => bytes,
+            Err(error) => return Some(format!("source season {season} texture bank {set} cannot be read: {error}")),
+        };
+        if let Err(error) = crate::g3d::validate_btx0_textures(&bytes, required) {
+            return Some(format!("source season {season}: {error}"));
+        }
+    }
+    None
+}
+
+/// Merge the source chunk's named materials into every seasonal ground
+/// texture bank selected by the destination area's existing environment.
+/// All seasons are prepared before any member is written. If a target set is
+/// shared by multiple seasons, incompatible seasonal versions are rejected
+/// instead of silently replacing one another.
+pub fn import_ground_chunk_textures(
+    bridge: &Bridge,
+    target_zone: usize,
+    source_zone: usize,
+    source_chunk: usize,
+) -> Result<(), Error> {
+    let zones = world::zones(bridge)?;
+    let target_area = zones.get(target_zone)
+        .ok_or_else(|| Error::Missing(format!("zone {target_zone}")))?.area;
+    let source_area = zones.get(source_zone)
+        .ok_or_else(|| Error::Missing(format!("zone {source_zone}")))?.area;
+    let required_set = ground_chunk_materials(bridge, source_chunk)?;
+    if required_set.is_empty() {
+        return Ok(());
+    }
+    let mut required: Vec<String> = required_set.into_iter().collect();
+    required.sort();
+
+    let target_sets = seasonal_texture_sets_for_area(bridge, target_area)?;
+    let source_sets = seasonal_texture_sets_for_area(bridge, source_area)?;
+    if target_sets.is_empty() || source_sets.is_empty() {
+        return Err(Error::Format("ground chunk source or destination has no seasonal texture banks".into()));
+    }
+
+    let mut staged = BTreeMap::<usize, Vec<u8>>::new();
+    for (season, &target_set) in target_sets.iter().enumerate() {
+        let source_set = source_sets[season.min(source_sets.len() - 1)];
+        let source_bytes = bridge.member(Member { arc: GROUND_TEXTURES, index: source_set })?;
+        let target_bytes = match staged.get(&target_set) {
+            Some(bytes) => bytes.clone(),
+            None => bridge.member(Member { arc: GROUND_TEXTURES, index: target_set })?,
+        };
+        if let Some(merged) = crate::g3d::merge_btx0(&target_bytes, &source_bytes, &required)
+            .map_err(Error::BadPath)?
+        {
+            staged.insert(target_set, merged);
+        }
+    }
+
+    for (set, bytes) in staged {
+        crate::catalog::write_member(
+            bridge,
+            Member { arc: GROUND_TEXTURES, index: set },
+            &bytes,
+        )?;
+    }
+    Ok(())
+}
+
+/// Every reusable full-size ground chunk in the ROM. Importable entries can
+/// bring in their source texture dependencies; incomplete source banks stay
+/// visible with a blocker explaining why they cannot be imported.
 pub fn ground_library(bridge: &Bridge, target_zone: usize) -> Result<Vec<GroundAsset>, Error> {
     let key = format!("map-asset-ground-library/{target_zone}");
     bridge.cached(&key, || ground_library_uncached(bridge, target_zone))
@@ -169,9 +256,9 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
     let current_area = zones.get(target_zone)
         .ok_or_else(|| Error::Missing(format!("zone {target_zone}")))?
         .area;
-    // Theme candidates have already passed the current map's own ground and
-    // placed-model checks. A chunk may therefore become available by
-    // selecting another complete built-in environment.
+    // Keep track of the built-in environments that could render a chunk
+    // without imports. This is informational; stamping now merges a chunk's
+    // required textures into the currently selected environment instead.
     let candidate_themes: Vec<MapTheme> = themes(bridge, target_zone)?
         .into_iter()
         .filter(|theme| theme.compatible)
@@ -201,12 +288,18 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
         }
     }
     let preferred_area = canonical_area(current_area);
-    let current_available = candidate_textures.iter()
-        .find(|(area, _)| *area == preferred_area)
-        .map(|(_, names)| names.clone())
-        .unwrap_or_default();
+    let mut current_available: Option<HashSet<String>> = None;
+    for set in seasonal_texture_sets_for_area(bridge, current_area)? {
+        let names = texture_names(bridge, set)?;
+        match &mut current_available {
+            Some(intersection) => intersection.retain(|name| names.contains(name)),
+            None => current_available = Some(names),
+        }
+    }
+    let current_available = current_available.unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut source_validation = HashMap::<(u16, Vec<String>), Option<String>>::new();
     for source in zones.iter() {
         let Ok(chunks) = zonemap::zone_chunks(bridge, source.id) else { continue };
         for (x, z, chunk_id) in chunks {
@@ -230,16 +323,20 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
                     .find(|(_, available)| required.is_subset(available))
                     .map(|(area, _)| *area)
             });
-            let mut missing_textures: Vec<String> = required
-                .difference(&current_available)
-                .cloned()
+            let mut missing_textures: Vec<String> = required.iter().cloned()
+                .filter(|name| !current_available.contains(name))
                 .collect();
             missing_textures.sort();
-            let missing_textures = if matching_area.is_some() {
-                Vec::new()
-            } else {
-                missing_textures
+            let required_key: Vec<String> = {
+                let mut names: Vec<String> = required.iter().cloned().collect();
+                names.sort();
+                names
             };
+            let validation_key = (canonical_area(source.area), required_key);
+            let import_blocker = source_validation.entry(validation_key).or_insert_with(|| {
+                let names: Vec<String> = required.iter().cloned().collect();
+                source_ground_texture_blocker(bridge, source.area, &names)
+            }).clone();
             out.push(GroundAsset {
                 source_zone: source.id,
                 source_x: x,
@@ -247,7 +344,10 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
                 source_name: source.name.clone(),
                 environment_area: matching_area,
                 compatible: matching_area.is_some(),
-                missing_textures,
+                importable: import_blocker.is_none(),
+                import_blocker,
+                requires_texture_import: missing_textures.clone(),
+                missing_textures: if matching_area.is_some() { Vec::new() } else { missing_textures },
             });
         }
     }

@@ -458,14 +458,6 @@ pub fn stamp_ground_chunk(
         .map(|(_, _, chunk)| *chunk)
         .ok_or_else(|| Error::Missing(format!("ground chunk {source_zone}:{source_x},{source_z}")))?;
 
-    let missing = crate::map_assets::ground_chunk_compatibility(bridge, zone_id, source_chunk)?;
-    if !missing.is_empty() {
-        return Err(Error::BadPath(format!(
-            "ground chunk uses textures unavailable in every season: {}",
-            missing.into_iter().take(6).collect::<Vec<_>>().join(", ")
-        )));
-    }
-
     let old_matrix = zone.matrix;
     let current_matrix = matrix(bridge, old_matrix)?;
     let owned: Vec<(usize, usize)> = (0..current_matrix.width * current_matrix.height)
@@ -506,13 +498,13 @@ pub fn stamp_ground_chunk(
     }
     let merged = ground_with_destination_objects(&ground, &destination)?;
 
-    // Add the copied chunk and cloned matrix as independent mod members.
+    // Preflight both archive allocations before adding dependencies. If a
+    // later write fails, only unused texture/chunk/matrix members can remain;
+    // the zone header is changed last and never points at incomplete assets.
     let new_chunk = next_archive_member(bridge, CHUNKS)?;
     if new_chunk >= u32::MAX as usize {
         return Err(Error::BadPath("no free chunk member index remains".into()));
     }
-    crate::catalog::write_member(bridge, Member { arc: CHUNKS, index: new_chunk }, &merged)?;
-
     let mut matrix_bytes = bridge.member(Member { arc: MATRICES, index: old_matrix as usize })?;
     let chunk_at = 8 + matrix_cell * 4;
     let chunk_slot = matrix_bytes.get_mut(chunk_at..chunk_at + 4)
@@ -524,6 +516,18 @@ pub fn stamp_ground_chunk(
             "Black/White has no free map matrix IDs left (valid IDs are 0..254)".into()
         ));
     }
+
+    // Bring the mesh's named textures and palettes into the destination
+    // environment's own seasonal banks. The map keeps its current area ID.
+    crate::map_assets::import_ground_chunk_textures(
+        bridge,
+        zone_id,
+        source_zone,
+        source_chunk,
+    )?;
+
+    // The dependencies are available before the new chunk becomes reachable.
+    crate::catalog::write_member(bridge, Member { arc: CHUNKS, index: new_chunk }, &merged)?;
     crate::catalog::write_member(
         bridge,
         Member { arc: MATRICES, index: new_matrix },

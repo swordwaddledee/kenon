@@ -132,7 +132,12 @@ struct Dict<'a> {
 fn dict(b: &[u8], off: usize) -> Option<Dict<'_>> {
     let count = *b.get(off + 1)? as usize;
     let size = rd16(b, off + 2)? as usize;
-    if b[off] != 0 || rd16(b, off + 4)? != 8 || rd16(b, off + 6)? as usize != 8 + (count + 1) * 4 {
+    let minimum = 8usize.checked_add((count + 1).checked_mul(4)?)?;
+    if size < minimum
+        || b[off] != 0
+        || rd16(b, off + 4)? != 8
+        || rd16(b, off + 6)? as usize != minimum
+    {
         return None;
     }
     let names = (off + size).checked_sub(count * 16)?;
@@ -936,6 +941,12 @@ mod tests {
         let destination = sample_named("u", [0, 0x001F, 0x03E0, 0x7C00]);
         let source = sample_named("u", [0, 0x7C00, 0x03E0, 0x001F]);
         assert!(merge_btx0(&destination, &source, &["u".to_string()]).is_err());
+    }
+
+    #[test]
+    fn rejects_dictionary_truncated_before_its_root_node() {
+        let bytes = [0u8, 0, 11, 0, 8, 0, 12, 0, 127, 0, 0];
+        assert!(dict(&bytes, 0).is_none());
     }
 
     #[test]

@@ -90,6 +90,9 @@
     sourceName: string;
     environmentArea: number | null;
     compatible: boolean;
+    importable: boolean;
+    importBlocker: string | null;
+    requiresTextureImport: string[];
     missingTextures: string[];
   }
   interface MessageRef {
@@ -559,8 +562,8 @@
         newAssetKey = firstImportable ? assetKey(firstImportable) : null;
       }
       const selectedGround = newGroundKey === null ? null : groundLibrary[newGroundKey];
-      if (!selectedGround?.compatible) {
-        const firstGround = groundLibrary.findIndex((p) => p.compatible);
+      if (!selectedGround?.importable) {
+        const firstGround = groundLibrary.findIndex((p) => p.importable);
         newGroundKey = firstGround >= 0 ? firstGround : null;
       }
       loadPropInfo(list.map((q) => q.model));
@@ -705,19 +708,15 @@
   async function stampGround(p: Pt) {
     if (newGroundKey === null || !map || busy) return;
     const source = groundLibrary[newGroundKey];
-    if (!source?.compatible || source.environmentArea === null) return;
+    if (!source?.importable) return;
     const { sourceZone, sourceX, sourceZ } = source;
     const targetX = Math.floor(p.x / 32);
     const targetZ = Math.floor(p.z / 32);
-    const previousArea = map.zone.area;
-    const switchArea = source.environmentArea !== canonicalArea(previousArea);
     busy = true;
     error = null;
     try {
-      if (switchArea) {
-        await invoke("set_map_theme", { zone: current, area: source.environmentArea });
-        themeArea = source.environmentArea;
-      }
+      // Import required texture/palette dependencies into this environment's
+      // seasonal ground banks before making the new chunk reachable.
       const previous = await invoke<number>("stamp_ground_chunk", {
         zone: current,
         targetX,
@@ -726,10 +725,7 @@
         sourceX,
         sourceZ,
       });
-      const changes: Step[] = [];
-      if (switchArea) changes.push({ t: "theme", previous: previousArea });
-      changes.push({ t: "matrix", previous });
-      undo = [...undo.slice(-99), ...changes];
+      undo = [...undo.slice(-99), { t: "matrix", previous }];
       adding = null;
       picked = null;
       pickedProp = null;
@@ -738,11 +734,6 @@
       onSaved();
       play("decide");
     } catch (err) {
-      if (switchArea) {
-        await invoke("set_map_theme", { zone: current, area: previousArea }).catch(() => {});
-        themeArea = canonicalArea(previousArea);
-        await load();
-      }
       error = String(err);
       play("cancel");
     } finally {
@@ -2001,17 +1992,17 @@
   const assetKey = (p: PropAsset) => p.sourceArea * 65536 + p.model;
   const propAssetThumb = (key: number) =>
     asset(`propasset/${Math.floor(key / 65536)}/${key % 65536}?px=64`);
-  const compatibleGroundLibrary = $derived(groundLibrary.filter((p) => p.compatible));
-  const unavailableGroundLibrary = $derived(groundLibrary.filter((p) => !p.compatible));
-  const themeLabel = (area: number) =>
-    mapThemes.find((theme) => theme.area === area)?.name ?? `Area ${area}`;
-  const groundOptions = $derived(compatibleGroundLibrary.map((p) => [
+  const importableGroundLibrary = $derived(groundLibrary.filter((p) => p.importable));
+  const unavailableGroundLibrary = $derived(groundLibrary.filter((p) => !p.importable));
+  const groundOptions = $derived(importableGroundLibrary.map((p) => [
     groundLibrary.findIndex((candidate) =>
       candidate.sourceZone === p.sourceZone &&
       candidate.sourceX === p.sourceX &&
       candidate.sourceZ === p.sourceZ
     ),
-    `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}${p.environmentArea !== themeArea ? ` · switch to ${themeLabel(p.environmentArea!)}` : ""}`,
+    p.requiresTextureImport.length
+      ? `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ} · imports ${p.requiresTextureImport.length} texture(s)`
+      : `${p.sourceName} · chunk ${p.sourceX}, ${p.sourceZ}`,
   ] as [number, string]));
   const compatiblePropLibrary = $derived(propLibrary.filter((p) => p.importable));
   const unavailablePropLibrary = $derived(propLibrary.filter((p) => !p.importable));
@@ -2160,33 +2151,33 @@
       {/if}
       {#if adding === "ground"}
         <h3>3D ground chunk library</h3>
-        {#if compatibleGroundLibrary.length}
+        {#if importableGroundLibrary.length}
           <SearchSelect
             bind:value={newGroundKey}
             options={groundOptions}
-            label="Search compatible ground chunks"
+            label="Search importable ground chunks"
           />
-          <p class="muted small">{compatibleGroundLibrary.length} full 32 × 32 ground chunks can be stamped into this map. The source mesh, texture UVs, and gameplay tile attributes travel together.</p>
+          <p class="muted small">{importableGroundLibrary.length} full 32 × 32 ground chunks can be stamped into this map. Missing named textures and palettes are imported into the current environment's seasonal ground banks; the mesh, UVs, and gameplay tile attributes travel together.</p>
         {:else}
-          <p class="muted small">No ground chunks currently match this environment across all seasons.</p>
+          <p class="muted small">No ground chunks have complete, readable source texture banks for import.</p>
         {/if}
         {#if unavailableGroundLibrary.length}
           <details class="asset-availability">
-            <summary>{unavailableGroundLibrary.length} other chunks need different textures</summary>
+            <summary>{unavailableGroundLibrary.length} chunks have unresolved source textures</summary>
             <ul>
               {#each unavailableGroundLibrary.slice(0, 25) as p (`${p.sourceZone}:${p.sourceX}:${p.sourceZ}`)}
                 <li>
                   <strong>{p.sourceName} · {p.sourceX}, {p.sourceZ}</strong>
-                  <span class="muted"> · missing {p.missingTextures.slice(0, 3).join(", ")}{p.missingTextures.length > 3 ? "…" : ""}</span>
+                  <span class="muted"> · {p.importBlocker ?? "Source texture dependencies are unavailable"}</span>
                 </li>
               {/each}
             </ul>
             {#if unavailableGroundLibrary.length > 25}
-              <p class="muted small">Showing 25 of {unavailableGroundLibrary.length}. Selecting another compatible environment may unlock more chunks.</p>
+              <p class="muted small">Showing 25 of {unavailableGroundLibrary.length}. These chunks cannot be merged until their source texture/palette dependencies are available.</p>
             {/if}
           </details>
         {/if}
-        <p class="muted small">Click a cell on the map to replace its 32 × 32 chunk. Existing placed objects in that cell are retained. Undo restores the previous map matrix.</p>
+        <p class="muted small">Click a cell on the map to replace its 32 × 32 chunk. Existing placed objects in that cell are retained. Undo restores the previous map matrix; texture resources imported into the environment remain available for reuse.</p>
       {/if}
       {#if adding === "prop"}
         <h3>Object library</h3>
