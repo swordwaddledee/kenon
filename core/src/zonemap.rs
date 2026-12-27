@@ -27,6 +27,7 @@ const OBJECT_CODES: u16 = 48;
 const CHUNKS: u16 = 8;
 const EVENT_FILES: u16 = 125;
 const ZONE_HEADERS: u16 = 12;
+const ZONE_RECORD: usize = 48;
 const CHUNK_TILES: usize = 32;
 const TILE_RECORD: usize = 8;
 

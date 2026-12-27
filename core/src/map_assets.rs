@@ -6,7 +6,7 @@
 //! The same check is made for placed models so an environment swap cannot
 //! silently make existing buildings disappear.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -66,7 +66,7 @@ fn ground_chunk_materials(bridge: &Bridge, chunk_id: usize) -> Result<HashSet<St
             .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid model offset")))?;
         let model = nsbmd::parse(model_bytes)
             .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
-        Ok(model.materials.iter().filter_map(|material| material.texture.clone()).collect())
+        Ok(model.materials.iter().filter_map(|material| material.texture.clone()).collect::<HashSet<_>>())
     }).map(|names| names.as_ref().clone())
 }
 
@@ -86,7 +86,7 @@ fn ground_chunk_palette_pairs(
             .ok_or_else(|| Error::Format(format!("map chunk {chunk_id} has an invalid 3D model")))?;
         Ok(model.materials.iter().filter_map(|material| {
             Some((material.texture.clone()?, material.palette.clone()?))
-        }).collect())
+        }).collect::<HashSet<_>>())
     }).map(|pairs| pairs.as_ref().clone())
 }
 
@@ -500,7 +500,7 @@ pub fn import_ground_chunk_textures(
         return Err(Error::Format("ground chunk source or destination has no seasonal texture banks".into()));
     }
 
-    let mut staged = BTreeMap::<usize, Vec<u8>>::new();
+    let mut staged: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     for (target_season, &target_set) in target_sets.iter().enumerate() {
         // A dedicated area has one fixed texture bank. Copy the season the
         // editor is displaying; built-in seasonal areas receive all four

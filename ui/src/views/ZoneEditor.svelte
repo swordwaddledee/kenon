@@ -270,8 +270,8 @@
   // All-area objects are filtered by exact texture-name dependencies.
   let propLibrary = $state<PropAsset[]>([]);
   let groundLibrary = $state<GroundAsset[]>([]);
-  let newGroundKey = $state<number | null>(null);
-  let newAssetKey = $state<number | null>(null);
+  let newGroundKey = $state(-1);
+  let newAssetKey = $state(-1);
   let mapThemes = $state<MapTheme[]>([]);
   let themeArea = $state<number | null>(null);
   // Model file name per model id of the zone's area (pc_01, stair_u01...).
@@ -583,22 +583,22 @@
       modelNames = Object.fromEntries(names);
       propLibrary = library;
       groundLibrary = grounds;
-      if (newAssetKey === null || !propLibrary.some((p) => p.importable && assetKey(p) === newAssetKey)) {
+      if (newAssetKey < 0 || !propLibrary.some((p) => p.importable && assetKey(p) === newAssetKey)) {
         const firstImportable = propLibrary.find((p) => p.importable);
-        newAssetKey = firstImportable ? assetKey(firstImportable) : null;
+        newAssetKey = firstImportable ? assetKey(firstImportable) : -1;
       }
-      const selectedGround = newGroundKey === null ? null : groundLibrary[newGroundKey];
+      const selectedGround = newGroundKey < 0 ? null : groundLibrary[newGroundKey];
       if (!selectedGround?.importable) {
         const firstGround = groundLibrary.findIndex((p) => p.importable);
-        newGroundKey = firstGround >= 0 ? firstGround : null;
+        newGroundKey = firstGround >= 0 ? firstGround : -1;
       }
       loadPropInfo(list.map((q) => q.model));
     } catch {
       placed = [];
       propLibrary = [];
       groundLibrary = [];
-      newAssetKey = null;
-      newGroundKey = null;
+      newAssetKey = -1;
+      newGroundKey = -1;
     }
   }
 
@@ -694,7 +694,7 @@
     area >= 2 && area < 0xD2 ? 2 + Math.floor((area - 2) / 4) * 4 : area;
 
   async function addProp(p: Pt) {
-    if (newAssetKey === null || busy) return;
+    if (newAssetKey < 0 || busy) return;
     const chosen = propLibrary.find((asset) => assetKey(asset) === newAssetKey);
     if (!chosen?.importable) return;
     busy = true;
@@ -732,7 +732,7 @@
   }
 
   async function stampGround(p: Pt) {
-    if (newGroundKey === null || !map || busy) return;
+    if (newGroundKey < 0 || !map || busy) return;
     const source = groundLibrary[newGroundKey];
     if (!source?.importable) return;
     const { sourceZone, sourceX, sourceZ } = source;
@@ -1694,7 +1694,7 @@
     pickedProp = null;
     placed = [];
     scripts = [];
-    newGroundKey = null;
+    newGroundKey = -1;
     adding = null;
     drag = null;
     moving = null;

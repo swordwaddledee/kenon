@@ -720,7 +720,7 @@ pub fn merge_btx0_with_palettes(
                     .map_err(|_| "destination palette data exceeds the G3D offset range")?;
                 let mut record = source_palette.record;
                 record[..2].copy_from_slice(&offset.to_le_bytes());
-                palette_data.extend_from_slice(palette_bytes);
+                palette_data.extend_from_slice(&palette_bytes);
                 align_eight(&mut palette_data);
                 palette_records.push(PaletteRecord { name: alias_name, bytes: record });
                 changed = true;
@@ -1000,7 +1000,7 @@ mod tests {
         let mut parent = 0usize;
         let mut child = raw[1] as usize;
         loop {
-            if parent >= names.len() + 1 || child >= names.len() + 1 {
+            if parent > names.len() || child > names.len() {
                 return None;
             }
             let parent_bit = raw[parent * 4] as i16;

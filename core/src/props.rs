@@ -487,11 +487,6 @@ pub fn prop_library(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Erro
 fn prop_library_uncached(bridge: &Bridge, zone: usize) -> Result<Vec<PropAsset>, Error> {
     let target_area = area_for_zone(bridge, zone)?;
     let current_target = building_location(bridge, target_area)?;
-    let current_textures = texture_names(
-        bridge,
-        current_target.texture_archive,
-        current_target.texture_member,
-    )?;
     let (current_texture_resources, current_palette_resources) = texture_resources(
         bridge,
         current_target.texture_archive,
@@ -800,7 +795,7 @@ fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error>
     let files = (0..count).map(|i| rd32(set, 4 + (count + i) * 4)
         .ok_or_else(|| Error::Format("building set model offset is missing".into())))
         .collect::<Result<Vec<_>, _>>()?;
-    if defs.iter().chain(files.iter()).any(|&offset| offset as usize < old_header || offset as usize >= set.len()) {
+    if defs.iter().chain(files.iter()).any(|&offset| (offset as usize) < old_header || (offset as usize) >= set.len()) {
         return Err(Error::Format("building set contains an invalid model offset".into()));
     }
 
