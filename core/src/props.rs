@@ -9,6 +9,8 @@
 //! `ov021/field_buildmodel.c`, `field_g3d_map_block.c`). Models come from
 //! the area's member of a/2/3/0 (outdoors) or a/2/2/9 (indoors).
 
+use std::collections::{BTreeMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{Bridge, Error, Member};
@@ -568,7 +570,7 @@ fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error>
     out[2] = (new_count * 2) as u8;
 
     for (i, offset) in defs.iter().enumerate() {
-        out[4 + i * 4..8 + i * 4].copy_from_slice(&(offset + 8).to_le_bytes());
+        out[4 + i * 4..8 + i * 4].copy_from_slice(&(*offset + 8).to_le_bytes());
     }
     out[4 + count * 4..8 + count * 4].copy_from_slice(&(new_def as u32).to_le_bytes());
     for (i, offset) in files.iter().enumerate() {
