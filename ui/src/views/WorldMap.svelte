@@ -25,6 +25,11 @@
     y: number;
     fly: boolean;
   }
+  interface ZoneSlot {
+    id: number;
+    name: string;
+    place: string;
+  }
   interface Zone {
     id: number;
     name: string;
@@ -72,6 +77,8 @@
     return () => cancelAnimationFrame(frameId);
   });
   let zones = $state<Zone[]>([]);
+  // Every game map slot, including interiors and maps absent from the Town Map.
+  let allZones = $state<ZoneSlot[]>([]);
   let trainerNames = $state<Entry[]>([]);
   // The largest whole scale that fits the pane, unless the user zoomed.
   let fit = $state(3);
@@ -91,6 +98,7 @@
     once("spots", () => invoke<Spot[]>("map_spots"))
       .then((s) => (spots = s))
       .catch((e) => (error = String(e)));
+    invoke<ZoneSlot[]>("zones").then((z) => (allZones = z)).catch((e) => (error = String(e)));
     tableEntries("trainers").then((t) => (trainerNames = t)).catch(() => {});
     return () => audio?.pause();
   });
@@ -157,6 +165,24 @@
     }
   }
 
+  async function chooseMapSlot(zone: number) {
+    const slot = allZones.find((z) => z.id === zone);
+    if (!slot || loadingPlace) return;
+    play("decide");
+    selected = { zone, place: slot.place || slot.name, kind: "place", x: 0, y: 0, fly: false };
+    zones = [];
+    placeError = null;
+    loadingPlace = true;
+    try {
+      zones = await invoke<Zone[]>("map_place", { zone });
+      edit(zone);
+    } catch (e) {
+      placeError = String(e);
+    } finally {
+      loadingPlace = false;
+    }
+  }
+
   function edit(zone: number) {
     stopMusic();
     editing = {
@@ -201,6 +227,15 @@
       <p class="bad pad">{error}</p>
     {/if}
     {#if placeError}<p class="bad pad">{placeError}</p>{/if}
+    <div class="find">
+      <SearchSelect
+        value={selected?.zone ?? -1}
+        label="Repurpose any map slot"
+        options={[[-1, "Choose a map slot..."], ...allZones.map((z): [number, string] => [z.id, z.id + ": " + z.name])]}
+        onchange={(id) => id >= 0 && chooseMapSlot(id)}
+      />
+      <span class="muted">Choose an existing slot to turn it into a Januz location. This is the initial, ROM-compatible workflow.</span>
+    </div>
     {#if spots.length}
       <div class="find">
         <SearchSelect
@@ -212,7 +247,7 @@
             if (s) choose(s);
           }}
         />
-        <span class="muted">Click a place to edit its maps. Ctrl+wheel zooms, middle-drag moves.</span>
+        <span class="muted">The Town Map is a reference only. Ctrl+wheel zooms; middle-drag moves.</span>
       </div>
     {/if}
     {#if hover && tip}
@@ -222,7 +257,7 @@
     <div class="viewport" bind:this={frame} onpointerdown={pan}>
     {#if !error}
       <div class="canvas" style="width: {WIDTH * scale}px; height: {HEIGHT * scale}px">
-        <img class="px" src={asset("townmap")} alt="Unova" style="width: {WIDTH * scale}px" />
+        <img class="px" src={asset("townmap")} alt="Base game map reference" style="width: {WIDTH * scale}px" />
         {#each spots as s (s.zone)}
           <button
             class="spot {s.kind}"
@@ -243,7 +278,7 @@
 
   <aside class="details">
     {#if !selected}
-      <p class="muted pad">Pick a city, route or place on the map.</p>
+      <p class="muted pad">Choose a map slot above, or pick a location from the reference map. Any selected slot can be rebuilt as a Januz location.</p>
     {:else}
       <div class="head">
         <h2>{selected.place}</h2>
