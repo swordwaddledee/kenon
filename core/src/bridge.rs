@@ -704,6 +704,19 @@ impl Bridge {
                     origin: None,
                 })
             }
+            Some("propasset") if parts.len() == 3 => {
+                // A reusable model from any source area, previewed with that
+                // area's own building texture archive.
+                let area = number(1)? as u16;
+                let model = number(2)? as u16;
+                let px = query_number("px").unwrap_or(64).clamp(8, 1024);
+                let image = crate::maprender::render_prop_asset(self, area, model, px)?;
+                Ok(Asset {
+                    mime: "image/png",
+                    bytes: crate::maprender::encode_png_fast(&image),
+                    origin: None,
+                })
+            }
             Some("maprender") if parts.len() == 2 || parts.len() == 3 => {
                 // A zone's map as the game draws it (see `maprender`).
                 let zone = number(1)?;
