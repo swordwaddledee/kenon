@@ -210,7 +210,7 @@ fn ground_library_uncached(bridge: &Bridge, target_zone: usize) -> Result<Vec<Gr
             }
             let Ok(bytes) = bridge.member(Member { arc: CHUNKS, index: chunk_id }) else { continue };
             let Some((_, width, height)) = zonemap::chunk_grid(&bytes) else { continue };
-            if width != 32 || height != 32 {
+            if width != 32 || height != 32 || zonemap::chunk_object_span(&bytes).is_err() {
                 continue;
             }
             let required = match ground_chunk_materials(bridge, chunk_id) {
