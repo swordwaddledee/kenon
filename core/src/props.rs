@@ -284,27 +284,23 @@ fn building_set(bridge: &Bridge, zone: usize) -> Result<Vec<u8>, Error> {
         index: 0,
     })?;
     let area = rd16(&headers, zone * 48 + 2).unwrap_or(0);
-    let area_file = bridge
-        .source()
-        .read("a/0/1/3")
-        .map_err(|e| Error::Missing(format!("a/0/1/3: {e}")))?;
-    let indoor = area_file
-        .get(area as usize * 10 + 6)
-        .is_some_and(|&b| b != 0);
+    // A custom Januz environment edits this table in the project. Reading
+    // from the original ROM here would lose its indoor/outdoor selection.
+    let area_file = bridge.read_file("a/0/1/3")?;
+    let area_start = area as usize * 10;
+    let area_record = area_file
+        .get(area_start..area_start + 10)
+        .ok_or_else(|| Error::Missing(format!("area {area}")))?;
+    let indoor = area_record[6] != 0;
     let arc = if indoor {
         BUILDINGS_INDOOR
     } else {
         BUILDINGS_OUTDOOR
     };
-    let count = bridge.base_archive(arc)?.len();
-    let m = if area >= 0xD2 {
-        area as usize - 0xD2
-    } else if area >= 2 {
-        (area as usize - 2) / 4
-    } else {
-        0
-    };
-    let member = if m < count { m } else { 0 };
+    // Count project-added archive members too: custom environments append
+    // their model set beyond the ROM archive's original length.
+    let count = visible_member_count(bridge, arc)?;
+    let member = building_member_for_area(area, count);
     let bytes = bridge.member(Member { arc, index: member })?;
     Ok(bytes)
 }
@@ -381,6 +377,17 @@ fn area_for_zone(bridge: &Bridge, zone: usize) -> Result<u16, Error> {
     rd16(&headers, zone * 48 + 2).ok_or_else(|| Error::Missing(format!("zone {zone}")))
 }
 
+fn building_member_for_area(area: u16, visible_count: usize) -> usize {
+    let wanted = if area >= 0xD2 {
+        area as usize - 0xD2
+    } else if area >= 2 {
+        (area as usize - 2) / 4
+    } else {
+        0
+    };
+    if wanted < visible_count { wanted } else { 0 }
+}
+
 fn visible_member_count(bridge: &Bridge, archive: u16) -> Result<usize, Error> {
     let base = bridge.base_archive(archive)?.len();
     let project = bridge
@@ -402,14 +409,7 @@ pub(crate) fn building_location(bridge: &Bridge, area: u16) -> Result<BuildingLo
         (BUILDINGS_OUTDOOR, 177)
     };
     let count = visible_member_count(bridge, model_archive)?;
-    let wanted = if area >= 0xD2 {
-        area as usize - 0xD2
-    } else if area >= 2 {
-        (area as usize - 2) / 4
-    } else {
-        0
-    };
-    let member = if wanted < count { wanted } else { 0 };
+    let member = building_member_for_area(area, count);
     Ok(BuildingLocation {
         model_archive,
         model_member: member,
@@ -947,6 +947,17 @@ fn append_model_set(set: &[u8], id: u16, model: &[u8]) -> Result<Vec<u8>, Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_appended_building_sets_are_resolved_by_the_prop_picker() {
+        // Area 266 maps to appended building member 56. The visible archive
+        // count includes this override even though the retail archive ended
+        // before that index.
+        assert_eq!(building_member_for_area(266, 57), 56);
+        assert_eq!(building_member_for_area(266, 56), 0);
+        // Seasonal built-in areas continue to share their four-season set.
+        assert_eq!(building_member_for_area(206, 52), 51);
+    }
 
     #[test]
     fn building_set_append_preserves_old_entries_and_adds_unique_id() {
